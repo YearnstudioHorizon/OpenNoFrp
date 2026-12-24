@@ -3,53 +3,19 @@
 package network
 
 import (
-	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 
-	"golang.org/x/sys/windows"
 	"golang.zx2c4.com/wireguard/tun"
+
+	"opennofrp/pkg/wintunutil"
 )
 
-func loadDriver() error {
-	executable, err := os.Executable()
-	if err != nil {
-		return err
-	}
-	path := filepath.Join(filepath.Dir(executable), "wintun.dll")
-	existing, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
-		file, err := os.CreateTemp(filepath.Dir(path), ".wintun-*.dll")
-		if err != nil {
-			return err
-		}
-		defer os.Remove(file.Name())
-		if _, err := file.Write(wintunDLL); err != nil {
-			file.Close()
-			return err
-		}
-		if err := file.Close(); err != nil {
-			return err
-		}
-		if err := os.Rename(file.Name(), path); err != nil {
-			return err
-		}
-	} else if err != nil {
-		return err
-	} else if !bytes.Equal(existing, wintunDLL) {
-		return fmt.Errorf("程序目录已有不同版本的 wintun.dll，请将接入程序放到独立目录")
-	}
-	_, err = windows.LoadLibraryEx(path, 0, windows.LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|windows.LOAD_LIBRARY_SEARCH_SYSTEM32)
-	return err
-}
-
 func OpenDevice() (tun.Device, func(), error) {
-	if err := loadDriver(); err != nil {
+	if _, err := wintunutil.EnsureLoaded(""); err != nil {
 		return nil, nil, fmt.Errorf("加载内置 Wintun 驱动失败：%w", err)
 	}
 	routes, err := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference='Stop'; Get-NetRoute -AddressFamily IPv4 | Where-Object DestinationPrefix -EQ '10.203.0.1/32' | Select-Object -ExpandProperty InterfaceIndex").CombinedOutput()
