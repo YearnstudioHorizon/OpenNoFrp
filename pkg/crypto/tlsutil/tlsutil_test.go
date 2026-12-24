@@ -5,6 +5,7 @@ import (
 	"encoding/pem"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -74,6 +75,19 @@ func TestLoadOrCreateCert(t *testing.T) {
 	}
 	if len(cert2.Certificate) == 0 {
 		t.Fatal("empty certificate after reload")
+	}
+
+	if runtime.GOOS != "windows" {
+		if fi, err := os.Stat(keyPath); err != nil {
+			t.Fatalf("stat keyPath failed: %v", err)
+		} else if fi.Mode().Perm() != 0o600 {
+			t.Fatalf("key perm = %#o, want 0600", fi.Mode().Perm())
+		}
+		if di, err := os.Stat(tmpDir); err != nil {
+			t.Fatalf("stat keyDir failed: %v", err)
+		} else if di.Mode().Perm() != 0o700 {
+			t.Fatalf("dir perm = %#o, want 0700", di.Mode().Perm())
+		}
 	}
 }
 

@@ -7,10 +7,31 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/BurntSushi/toml"
 )
+
+// DefaultDBPath 返回服务端 SQLite 数据库的平台默认路径。
+func DefaultDBPath() string {
+	return filepath.Join(DefaultDataDir(), "opennofrp.db")
+}
+
+// DefaultTLSCertPath 返回控制通道 TLS 证书的平台默认路径。
+func DefaultTLSCertPath() string {
+	return filepath.Join(DefaultDataDir(), "server.crt")
+}
+
+// DefaultTLSKeyPath 返回控制通道 TLS 私钥的平台默认路径。
+func DefaultTLSKeyPath() string {
+	return filepath.Join(DefaultDataDir(), "server.key")
+}
+
+// DefaultACMECacheDir 返回 ACME 证书缓存目录的平台默认路径。
+func DefaultACMECacheDir() string {
+	return filepath.Join(DefaultDataDir(), "acme")
+}
 
 // Config 是 Server 的顶层配置。
 type Config struct {
@@ -83,20 +104,7 @@ func Load(path string) (*Config, error) {
 	if _, err := toml.DecodeFile(path, &cfg); err != nil {
 		return nil, fmt.Errorf("config: decode %s: %w", path, err)
 	}
-	if filepath.Clean(path) == "/etc/opennofrp/server.toml" {
-		if cfg.Server.DBPath == "" {
-			cfg.Server.DBPath = "/var/lib/opennofrp/opennofrp.db"
-		}
-		if cfg.Server.TLSCertPath == "" {
-			cfg.Server.TLSCertPath = "/var/lib/opennofrp/server.crt"
-		}
-		if cfg.Server.TLSKeyPath == "" {
-			cfg.Server.TLSKeyPath = "/var/lib/opennofrp/server.key"
-		}
-		if cfg.Server.ACMECacheDir == "" {
-			cfg.Server.ACMECacheDir = "/var/lib/opennofrp/acme"
-		}
-	}
+	applyLegacyPaths(path, &cfg)
 
 	applyDefaults(&cfg)
 	if err := validate(&cfg); err != nil {
@@ -128,19 +136,19 @@ func applyDefaults(cfg *Config) {
 		cfg.Server.HeartbeatTimeoutSeconds = 90
 	}
 	if cfg.Server.DBPath == "" {
-		cfg.Server.DBPath = "/var/lib/opennofrp-server/opennofrp.db"
+		cfg.Server.DBPath = DefaultDBPath()
 	}
 	if cfg.Server.ClientBinDir == "" {
-		cfg.Server.ClientBinDir = "/opt/opennofrp-server/client-bins"
+		cfg.Server.ClientBinDir = DefaultClientBinDir()
 	}
 	if cfg.Server.TLSCertPath == "" {
-		cfg.Server.TLSCertPath = "/var/lib/opennofrp-server/server.crt"
+		cfg.Server.TLSCertPath = DefaultTLSCertPath()
 	}
 	if cfg.Server.TLSKeyPath == "" {
-		cfg.Server.TLSKeyPath = "/var/lib/opennofrp-server/server.key"
+		cfg.Server.TLSKeyPath = DefaultTLSKeyPath()
 	}
 	if cfg.Server.ACMECacheDir == "" {
-		cfg.Server.ACMECacheDir = "/var/lib/opennofrp-server/acme"
+		cfg.Server.ACMECacheDir = DefaultACMECacheDir()
 	}
 	if cfg.Log.Level == "" {
 		cfg.Log.Level = "info"
@@ -181,7 +189,7 @@ func ParsePublicBaseURL(raw string) (*url.URL, error) {
 
 // ExampleTOML 返回一份带注释的服务端示例配置。
 func ExampleTOML() string {
-	return `# OpenNoFrp Server configuration
+	return fmt.Sprintf(`# OpenNoFrp Server configuration
 # This process NEVER touches iptables/nftables/routing/sysctls. It is a
 # pure userspace TCP/UDP forwarder. See docs/01-architecture.md.
 
@@ -192,8 +200,8 @@ control_port = 17000
 panel_addr = "127.0.0.1"
 panel_port = 8080
 # HTTP by default. Set both PEM paths to enable HTTPS on this listener.
-# panel_tls_cert = "/etc/opennofrp-server/panel.crt"
-# panel_tls_key = "/etc/opennofrp-server/panel.key"
+# panel_tls_cert = %s
+# panel_tls_key = %s
 # Allow Prometheus to scrape /metrics with "Authorization: Bearer <token>".
 # Empty = /metrics requires a panel login session.
 # metrics_token = "change-me"
@@ -203,8 +211,8 @@ heartbeat_timeout_seconds = 90
 max_tcp_connections = 512
 # Close TCP forwards after this many seconds without traffic in either direction.
 tcp_idle_timeout_seconds = 300
-db_path = "/var/lib/opennofrp-server/opennofrp.db"
-client_bin_dir = "/opt/opennofrp-server/client-bins"
+db_path = %s
+client_bin_dir = %s
 # public_base_url = "https://frp.example.com"
 # panel_trusted_proxies = "127.0.0.1/32,::1/128" # only with a trusted HTTPS reverse proxy
 # control_host = "control.example.com" # defaults to the public_base_url host for generated configs
@@ -212,12 +220,19 @@ client_bin_dir = "/opt/opennofrp-server/client-bins"
 # ACME automatic certificates for HTTPS rules (Let's Encrypt by default).
 # Certificates are only requested when acme_accept_tos = true.
 # acme_email = "admin@example.com"
-# acme_cache_dir = "/var/lib/opennofrp-server/acme"
+# acme_cache_dir = %s
 # acme_directory_url = ""  # empty = Let's Encrypt production
 # acme_accept_tos = false
 
 [log]
 level = "info"
-# file = "/var/log/opennofrp/server.log"  # empty = stdout
-`
+# file = %s  # empty = stdout
+`,
+		strconv.Quote(DefaultPanelTLSCertPath()),
+		strconv.Quote(DefaultPanelTLSKeyPath()),
+		strconv.Quote(DefaultDBPath()),
+		strconv.Quote(DefaultClientBinDir()),
+		strconv.Quote(DefaultACMECacheDir()),
+		strconv.Quote(DefaultLogFile()),
+	)
 }

@@ -3,8 +3,10 @@ package store
 import (
 	"context"
 	"database/sql"
+	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -245,5 +247,32 @@ func TestRegisterClientConsumesTokenAndCreatesOneIdentity(t *testing.T) {
 	clients, err := st.ListClients(ctx)
 	if err != nil || len(clients) != 1 || clients[0].Name != "device label" {
 		t.Fatalf("want one registered device using the token label, got %v, %v", clients, err)
+	}
+}
+
+func TestOpenCreatesParentDirAndRestrictsFile(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "nested", "state", "opennofrp.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open nested db path failed: %v", err)
+	}
+	exists, err := st.AdminExists(context.Background())
+	if err != nil {
+		st.Close()
+		t.Fatalf("AdminExists failed: %v", err)
+	}
+	if exists {
+		st.Close()
+		t.Fatal("expected fresh db to have no admin")
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	fi, err := os.Stat(dbPath)
+	if err != nil {
+		t.Fatalf("stat db failed: %v", err)
+	}
+	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
+		t.Fatalf("db perm = %#o, want 0600", fi.Mode().Perm())
 	}
 }

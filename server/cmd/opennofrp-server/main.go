@@ -23,6 +23,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,17 +34,17 @@ import (
 	"golang.org/x/net/netutil"
 
 	"opennofrp/pkg/crypto/tlsutil"
+	"opennofrp/pkg/logutil"
 	"opennofrp/pkg/protocol"
 	"opennofrp/pkg/updater"
 	"opennofrp/pkg/version"
+	"opennofrp/pkg/winsec"
 	"opennofrp/server/internal/config"
 	"opennofrp/server/internal/listener"
 	"opennofrp/server/internal/panel"
 	"opennofrp/server/internal/session"
 	"opennofrp/server/internal/store"
 )
-
-const defaultConfigPath = "/etc/opennofrp-server/server.toml"
 
 func main() {
 	if len(os.Args) > 1 {
@@ -69,40 +70,43 @@ func main() {
 }
 
 func runInitConfig() {
-	path := defaultConfigPath
+	path := config.DefaultConfigPath()
 	for i := 2; i < len(os.Args); i++ {
 		if os.Args[i] == "-path" && i+1 < len(os.Args) {
 			path = os.Args[i+1]
 			i++
 		}
 	}
-	if err := os.MkdirAll(dirOf(path), 0o755); err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
-	}
-	if _, err := os.Stat(path); err == nil {
-		fmt.Fprintf(os.Stderr, "error: %s already exists, refusing to overwrite\n", path)
-		os.Exit(1)
-	}
-	if err := os.WriteFile(path, []byte(config.ExampleTOML()), 0o600); err != nil {
+	if err := initConfig(path); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
 	fmt.Printf("wrote example config to %s -- edit it before starting the server\n", path)
 }
 
-func dirOf(path string) string {
-	for i := len(path) - 1; i >= 0; i-- {
-		if path[i] == '/' {
-			return path[:i]
-		}
+func initConfig(path string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
 	}
-	return "."
+	if _, err := os.Stat(path); err == nil {
+		return fmt.Errorf("%s already exists, refusing to overwrite", path)
+	}
+	if err := os.WriteFile(path, []byte(config.ExampleTOML()), 0o600); err != nil {
+		return err
+	}
+	if err := winsec.RestrictFile(path); err != nil {
+		return err
+	}
+	return nil
+}
+
+func initServerLogger(cfg *config.Config) (*slog.Logger, io.Closer, error) {
+	return logutil.NewLogger(cfg.Log.Level, cfg.Log.File, true)
 }
 
 func runServer() {
 	var (
-		configPath = defaultConfigPath
+		configPath = config.DefaultConfigPath()
 	)
 	for i := 1; i < len(os.Args); i++ {
 		if os.Args[i] == "-c" && i+1 < len(os.Args) {
@@ -118,6 +122,14 @@ func runServer() {
 		logger.Error("failed to load config", "error", err)
 		os.Exit(1)
 	}
+
+	configuredLogger, logCloser, err := initServerLogger(cfg)
+	if err != nil {
+		logger.Error("failed to initialize logger", "error", err)
+		os.Exit(1)
+	}
+	defer logCloser.Close()
+	logger = configuredLogger
 
 	proxies, bad := listener.ParseTrustedProxies(cfg.Server.PanelTrustedProxies)
 	if len(bad) != 0 {
@@ -676,14 +688,25 @@ func hostFromAddr(bindAddr string) string {
 	return bindAddr
 }
 
+func sshdConfigPath() string {
+	if runtime.GOOS == "windows" {
+		programData := strings.TrimSpace(os.Getenv("ProgramData"))
+		if programData == "" {
+			programData = `C:\ProgramData`
+		}
+		return filepath.Join(programData, "ssh", "sshd_config")
+	}
+	return "/etc/ssh/sshd_config"
+}
+
 // reserveHostSSHPorts 将 OpenSSH 监听的端口加入保留集合，确保面板创建的
 // 任何规则都不会与运维人员自身对服务器的管理访问发生冲突。
 func reserveHostSSHPorts(ctx context.Context, st *store.Store, logger *slog.Logger) {
 	ports := map[uint16]string{22: "ssh(default)"}
-	if data, err := os.ReadFile("/etc/ssh/sshd_config"); err == nil {
+	if data, err := os.ReadFile(sshdConfigPath()); err == nil {
 		re := regexp.MustCompile(`^[Pp]ort\s+(\d+)`)
 		for _, line := range strings.Split(string(data), "\n") {
-			line = strings.TrimSpace(line)
+			line = strings.TrimSpace(strings.TrimPrefix(line, "\ufeff"))
 			if m := re.FindStringSubmatch(line); m != nil {
 				if p, err := strconv.Atoi(m[1]); err == nil && p > 0 && p <= 65535 {
 					ports[uint16(p)] = "ssh"
@@ -731,6 +754,9 @@ func ensureAdminSeeded(ctx context.Context, st *store.Store, cfg *config.Config,
 	fmt.Printf("\n=== opennofrp: initial admin account ===\nusername: admin\npassword: %s\nchange it in the panel after first login\n\n", initialPassword)
 	pwFile := strings.TrimSuffix(cfg.Server.DBPath, ".db") + "-initial-password.txt"
 	if err := os.WriteFile(pwFile, []byte("username=admin\npassword="+initialPassword+"\n"), 0o600); err == nil {
+		if rerr := winsec.RestrictFile(pwFile); rerr != nil {
+			logger.Warn("failed to restrict initial admin password file", "path", pwFile, "error", rerr)
+		}
 		logger.Info("initial admin password written", "path", pwFile)
 	}
 	return nil

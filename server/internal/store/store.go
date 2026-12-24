@@ -27,6 +27,8 @@ import (
 	_ "modernc.org/sqlite"
 
 	"golang.org/x/crypto/bcrypt"
+
+	"opennofrp/pkg/winsec"
 )
 
 // Store 封装 SQLite 数据库句柄。所有方法均可安全地并发使用（SQLite 本身会
@@ -40,6 +42,9 @@ func Open(path string) (*Store, error) {
 	// _pragma 参数配置 WAL 模式（读不阻塞写，写也不阻塞读——这个低流量的
 	// 控制面数据库始终处于单写者场景）以及 busy timeout（使短暂的锁竞争会
 	// 重试，而不是立即报错）。
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, fmt.Errorf("store: create db dir: %w", err)
+	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, err
@@ -50,6 +55,9 @@ func Open(path string) (*Store, error) {
 	}
 	if err := f.Close(); err != nil {
 		return nil, err
+	}
+	if err := winsec.RestrictFile(path); err != nil {
+		return nil, fmt.Errorf("store: restrict db file %s: %w", path, err)
 	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
