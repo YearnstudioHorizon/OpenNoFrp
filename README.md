@@ -6,7 +6,15 @@
 
 frp 的 `remotePort` 转发在多层 NAT/Docker 网络环境下，本地服务收到的连接源 IP 会变成 frpc 所在机器的内网 IP（或 TCP 层面直接丢失原始客户端 IP），这在需要按 IP 做限流/封禁/统计的场景（如游戏服务器、Web 服务）里是硬伤。
 
-OpenNoFrp 采用**本地 TPROXY 透明代理**方案，让本地服务**完全无需任何改造**（不要求支持 Proxy Protocol、不要求解析任何自定义协议头），`accept()`/`recvfrom()` 直接拿到的对端地址就是真实公网客户端 IP。详见 `docs/01-架构设计.md`。
+OpenNoFrp 在 Linux 上采用**本地 TPROXY 透明代理**、在 macOS 上采用 **utun + PF**、在 Windows 上采用 **Wintun + gVisor 用户态协议栈**方案，让满足条件的本地服务**无需改造协议**即可直接拿到真实公网客户端 IP（对于受平台限制的场景可平滑回退或使用 Proxy Protocol / `X-Forwarded-For`）。详见 `docs/01-架构设计.md` 与 [Windows 适配方案](docs/06-Windows适配方案.md)。
+
+## 平台支持
+
+| 平台 | `opennofrp-server` | `opennofrp-client` | `opennofrp-vpn` | 客户端服务托管 | 透明源 IP 保留与边界 |
+|---|---|---|---|---|---|
+| **Linux** (`amd64` / `arm64`) | ✅ 推荐（systemd） | ✅ 完整支持 | ✅ 完整支持 | systemd | TPROXY + 策略路由 + netns-worker；支持宿主机与 Docker bridge 容器的 TCP / UDP |
+| **macOS** (`amd64` / `arm64`) | ✅ 编译与运行支持 | ✅ 完整支持 | — | launchd | root 权限下通过 utun + 默认 PF `com.apple/*` 锚点保留 IPv4 访客到 IPv4 回环后端的 TCP 来源地址；其余回退普通转发 |
+| **Windows** (`amd64` / `arm64` / `386`) | ✅ 编译与运行支持（前台） | ✅ 完整支持 | ✅ 完整支持 | 原生 Windows SCM（`OpenNoFrpClient`，无 WinSW/NSSM） | 管理员权限下通过 Wintun (`10.204.0.2/30`) + gVisor 保留监听 `0.0.0.0`（或 Wintun IP）的 IPv4 TCP 真实源 IP；仅监听 `127.0.0.1`、UDP、IPv6 或非管理员自动回退普通转发（`strict_source_ip = true` 时拒连），详见 [Windows 适配方案](docs/06-Windows适配方案.md) |
 
 ## 快速开始与一键安装
 
@@ -31,9 +39,11 @@ gh attestation verify linux-server-install.sh --repo "$repo" \
 
 登录面板，点击 **「接入新机器」**。HTTP 面板生成包含一次性令牌和服务端指纹的 `client.toml`，供已安装的客户端使用。配置 `control_host` 或 `public_base_url` 指定客户端连接的主机。
 
-配置 HTTPS `public_base_url` 并通过 HTTPS 访问时，面板会生成一键安装命令。脚本在 root 执行前完整下载，通过发布证明校验客户端产物，再用一次性令牌和固定指纹注册。Linux 和 macOS 目标机器都需要 GitHub CLI。
+配置 HTTPS `public_base_url` 并通过 HTTPS 访问时，面板会同时生成 Linux / macOS 与 Windows（管理员 PowerShell，`/install_client.ps1`）一键安装命令。脚本在提权执行前完整下载，通过发布证明校验客户端产物，再用一次性令牌和固定指纹注册。Linux、macOS 和 Windows 目标机器都需要 GitHub CLI（`gh`）。
 
-macOS 通过 launchd 托管。开启规则的「保留来源 IP」后，运行在 root 权限下的 macOS 客户端可以通过 utun 和默认 PF 的 `com.apple/*` 锚点，将访客 IPv4 地址保留到 IPv4 回环后端。IPv6 访客、非回环目标或 PF 初始化失败时默认使用普通转发。若后端依赖源 IP 授权，可在客户端设置 `[server] strict_source_ip = true`，让要求保留来源 IP 的规则在无法保留时拒绝连接。
+macOS 通过 launchd 托管。开启规则的「保留来源 IP」后，运行在 root 权限下的 macOS 客户端可以通过 utun 和默认 PF 的 `com.apple/*` 锚点，将访客 IPv4 地址保留到 IPv4 回环后端。IPv6 访客、非回环目标或 PF 初始化失败时默认使用普通转发。
+
+Windows 客户端原生集成 Windows SCM 服务（服务名 `OpenNoFrpClient`，无需 WinSW/NSSM），除面板 HTTPS 一键接入外，也支持离线/自定义盘符安装脚本 `install/windows-client-install.ps1`、白名单卸载脚本 `install/windows-client-uninstall.ps1` 以及内置 `opennofrp-client.exe service <install|uninstall|start|stop|status>` 命令。在管理员 / `LocalSystem` 权限下，开启「保留来源 IP」时通过 Wintun + gVisor 透明保留监听 `0.0.0.0`（或 `10.204.0.2`）的 IPv4 TCP 服务真实源 IP；仅监听 `127.0.0.1` 的独占服务、UDP、IPv6 访客或非管理员模式默认平滑回退普通转发（推荐改用 Proxy Protocol v1/v2 或 HTTP `X-Forwarded-For`）。若后端依赖源 IP 授权，可在客户端设置 `[server] strict_source_ip = true`，让要求保留来源 IP 的规则在无法保留时直接拒绝连接。完整部署与排查见 [Windows 适配方案](docs/06-Windows适配方案.md)。
 
 ## 服务端一键迁移（点对点）
 
@@ -56,15 +66,19 @@ Server 和内网 Client 都需使用包含此功能的版本。
 ## 在线更新与国内加速镜像
 
 ### 1. 一键检查与在线自更新 (Self-Update)
-使用支持发布证明的 GitHub CLI 验证更新。命令会在替换前启动新二进制检查版本，并留下同目录的 `.bak` 供回滚。通过安装脚本配置并已运行的 Linux systemd 服务会自动重启并检查健康状态，失败时恢复旧二进制；其他安装方式手动重启对应服务。
+使用支持发布证明的 GitHub CLI 验证更新。命令会在替换前启动新二进制检查版本，并留下同目录的 `.bak` 供回滚。通过安装脚本配置并已运行的 Linux systemd 服务与 Windows SCM 服务（`OpenNoFrpClient`）会自动重启并检查健康状态（Windows 持续校验 6 秒 PID 稳定性），失败时恢复旧二进制；其他安装方式手动重启对应服务。
 ```bash
-# 服务端一键自更新
+# Linux 服务端一键自更新
 sudo /opt/opennofrp-server/opennofrp-server update
 
-# 客户端一键自更新
+# Linux 客户端一键自更新
 sudo /opt/opennofrp-client/opennofrp-client update
 ```
-Web 管理面板首页也集成了“检查更新”功能，可实时获取 GitHub 最新发行公告。
+```powershell
+# Windows 客户端一键自更新（管理员 PowerShell；需 gh.exe 位于系统 PATH 或默认安装目录）
+& "$env:ProgramFiles\OpenNoFrp\client\opennofrp-client.exe" update
+```
+Web 管理面板首页集成了“检查更新”功能，机器详情页也支持远程一键更新客户端，详见 [客户端一键更新](docs/05-客户端一键更新.md)。
 
 ### 2. 国内 GitHub 加速镜像
 针对国内部分服务器或本地网络访问 GitHub 缓慢、连接超时的情况，发行二进制允许走镜像。经官方仓库和发布工作流证明的清单用于校验文件长度和 SHA-256。镜像地址前缀为：
@@ -83,19 +97,26 @@ https://mirror.yearnstudio.cn/
 
 ## Docker 容器兼容性
 
-**`docker run -p` 标准端口映射（bridge 模式）无需任何改动即可保留真实源 IP**——OpenNoFrp Client 会自动检测目标端口属于宿主机进程还是某个容器，如果是容器，会用 `setns(2)` 让代理进程本身进入该容器的网络命名空间运行（即"netns-worker"），而不是要求你把容器改成 `--network host`。这个方案已经过真实 Go 代码端到端验证（含并发压测），完整技术细节和踩坑记录见 `docs/01-架构设计.md` 第六节。
+**Linux 下的 `docker run -p` 标准端口映射（bridge 模式）无需任何改动即可保留真实源 IP**——OpenNoFrp Client 会自动检测目标端口属于宿主机进程还是某个容器，如果是容器，会用 `setns(2)` 让代理进程本身进入该容器的网络命名空间运行（即"netns-worker"），而不是要求你把容器改成 `--network host`。这个方案已经过真实 Go 代码端到端验证（含并发压测），完整技术细节和踩坑记录见 `docs/01-架构设计.md` 第六节。
+
+> [!TIP]
+> **Windows Docker Desktop**：由于 Docker Desktop 将容器运行在 WSL2 Linux 虚拟机中，Windows 宿主机侧无法进入容器 netns；如需为 Docker Desktop 容器保留真实源 IP，建议直接在 WSL2 Linux 中运行现有 Linux 版 `opennofrp-client`。
 
 ## 目录结构
 
 ```
 OpenNoFrp/
 ├── README.md              本文件
-├── docs/                  详细设计文档、风险评估、部署手册
-├── .github/workflows/     GitHub Actions 自动化构建与多架构打包发布
+├── docs/                  详细设计文档、风险评估、部署与运维手册
+│   └── 06-Windows适配方案.md  Windows 安装、SCM 服务、透明源 IP 保留与自更新指南
+├── .github/workflows/     GitHub Actions 自动化测试、多架构交叉编译与签名发布
 ├── server/                云服务器端程序源码（Go，含 Web 管理面板、TLS 监听器）
-├── client/                本地客户端程序源码（Go，含 TPROXY helper、netns-worker）
-├── pkg/                   共享协议包（protocol、tlsutil、updater、version）
-└── install/               一键安装/卸载脚本（Linux）
+├── client/                本地客户端程序源码（Go，含 Linux TPROXY/netns、macOS utun/PF、Windows SCM/Wintun）
+├── vpn/                   临时 VPN 接入程序源码（Go，Windows / Linux 跨平台）
+├── pkg/                   共享包（protocol、tlsutil、logutil、winsec、wintunutil、tempvpn、updater、version）
+└── install/               一键安装/卸载脚本（Linux shell 与 Windows PowerShell）
+    ├── windows-client-install.ps1    Windows 客户端安装/升级脚本（支持自定义盘符与 8 秒健康检查回滚）
+    └── windows-client-uninstall.ps1  Windows 客户端白名单卸载脚本
 ```
 
 ## 安全版本升级
@@ -114,10 +135,11 @@ OpenNoFrp/
 - ✅ 共享协议包、Client/Server 核心代码、TPROXY helper
 - ✅ netns-worker 宿主/bridge 容器自动感知
 - ✅ macOS 客户端（launchd 托管，支持保留 IPv4 来源地址）
+- ✅ Windows 客户端（原生 SCM 服务、Wintun + gVisor 透明 TCP 源 IP 保留、PowerShell 一键安装/卸载与在线自更新 6 秒健康检查自动回滚）
 - ✅ 服务端一键点对点迁移（配置/数据库/证书打包，一次性令牌）
 - ✅ 单体 Go 二进制 + SQLite + 内嵌 Web 控制面板（带证书指纹展示与更新提示）
-- ✅ GitHub Actions 自动交叉编译多平台架构发布 (amd64 / arm64)
-- ✅ 命令行一键检查与自更新 (`opennofrp-server update` / `opennofrp-client update`)
+- ✅ GitHub Actions 自动交叉编译多平台架构发布 (Linux/macOS amd64/arm64，Windows amd64/arm64/386)
+- ✅ 命令行一键检查与自更新 (`opennofrp-server update` / `opennofrp-client update`) 及面板远程一键更新
 - ✅ 国内镜像加速自动回退与一键部署脚本优化
 - ✅ HTTP 反向代理规则（按域名/路径共享端口、WebSocket/SSE、真实 IP 提取、自定义不可用页面）
 - ✅ HTTPS（ACME 自动证书 / 自定义证书 / HTTP 自动跳转）与 TLS 透传（按 SNI 分流，不解密）
@@ -127,6 +149,6 @@ OpenNoFrp/
 - ✅ 规则统计、Prometheus `/metrics`、REST API（`/api/v1/*`）与 API 令牌
 - ✅ 面板安全：CSRF 校验、支持 HTTP 和 HTTPS 的管理面板、登录会话持久化
 - ✅ 客户端能力协商（旧版 Client 自动降级并在面板提示升级）
-- ✅ CI：gofmt / go vet / go test -race / govulncheck / 多架构交叉编译
+- ✅ CI：gofmt / go vet / go test -race / govulncheck / Windows 实机测试与 PowerShell AST 校验 / 多架构交叉编译
 
 详细设计见 `docs/03-产品形态设计.md`。
