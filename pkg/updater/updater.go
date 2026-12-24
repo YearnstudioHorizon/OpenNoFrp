@@ -20,7 +20,26 @@ import (
 	"opennofrp/pkg/version"
 )
 
-const GitHubRepo = "YearnstudioHorizon/OpenNoFrp"
+const (
+	GitHubRepo = "YearnstudioHorizon/OpenNoFrp"
+
+	WindowsClientServiceName = "OpenNoFrpClient"
+	WindowsServerServiceName = "OpenNoFrpServer"
+)
+
+// WindowsServiceName returns the standard Windows SCM service name for the
+// given OpenNoFrp component, or "" if the component does not map to a managed
+// Windows service.
+func WindowsServiceName(componentName string) string {
+	switch componentName {
+	case "opennofrp-client":
+		return WindowsClientServiceName
+	case "opennofrp-server":
+		return WindowsServerServiceName
+	default:
+		return ""
+	}
+}
 
 // ReleaseAsset 代表 GitHub Release 中的一个二进制资源文件
 type ReleaseAsset struct {
@@ -125,17 +144,17 @@ func SelfUpdate(ctx context.Context, componentName string) error {
 	if err != nil {
 		return err
 	}
-	managed := runtime.GOOS == "linux" &&
-		path == filepath.Join("/opt", componentName, componentName) &&
-		exec.CommandContext(ctx, "systemctl", "is-active", "--quiet", componentName+".service").Run() == nil
 	result, err := SelfUpdateWithResult(ctx, componentName)
 	if err != nil || !result.Updated {
 		return err
 	}
-	if managed {
-		return restartInstalledService(ctx, componentName, path)
+	restarted, err := maybeRestartInstalledService(ctx, componentName, path)
+	if err != nil {
+		return err
 	}
-	fmt.Printf("[OpenNoFrp] Restart %s to use the new executable. A backup is available at %s.bak.\n", componentName, path)
+	if !restarted {
+		fmt.Printf("[OpenNoFrp] Restart %s to use the new executable. A backup is available at %s.bak.\n", componentName, path)
+	}
 	return nil
 }
 
@@ -261,13 +280,8 @@ func selfUpdate(ctx context.Context, componentName string, installed func(string
 	if err != nil || !strings.HasPrefix(string(out), componentName+" "+latestTag+" (") {
 		return fmt.Errorf("verified binary failed executable version check")
 	}
-	if err := backupExecutable(execPath); err != nil {
+	if err := installExecutable(tmpFile.Name(), execPath); err != nil {
 		return err
-	}
-
-	// 在 Linux 上执行原子重命名替换 (即使原程序正在运行，inode 替换也是安全的)
-	if err := os.Rename(tmpFile.Name(), execPath); err != nil {
-		return fmt.Errorf("替换当前执行文件失败: %w (请确认是否有 sudo/管理员权限)", err)
 	}
 
 	fmt.Printf("[OpenNoFrp] 恭喜！已成功将 %s 更新至 %s\n", componentName, latestTag)
@@ -338,30 +352,12 @@ func downloadBounded(ctx context.Context, dst io.Writer, rawURL string, timeout 
 	return nil
 }
 
-func backupExecutable(path string) error {
-	f, err := os.Open(path)
+func executablePath() (string, error) {
+	path, err := os.Executable()
 	if err != nil {
-		return err
+		return "", err
 	}
-	defer f.Close()
-	backup, err := os.CreateTemp(filepath.Dir(path), ".opennofrp-backup-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(backup.Name())
-	if _, err := io.Copy(backup, f); err != nil {
-		backup.Close()
-		return err
-	}
-	if err := errors.Join(backup.Chmod(0755), backup.Sync(), backup.Close()); err != nil {
-		return err
-	}
-	return os.Rename(backup.Name(), path+".bak")
-}
-
-// RestorePrevious is used when an in-process restart fails before exec.
-func RestorePrevious(path string) error {
-	return os.Rename(path+".bak", path)
+	return filepath.EvalSymlinks(path)
 }
 
 // compareVersions 比较两个语义化版本号，若 latest 比 current 新则返回 true

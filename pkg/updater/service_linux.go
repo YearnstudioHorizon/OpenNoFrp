@@ -1,22 +1,24 @@
+//go:build linux
+
 package updater
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
 )
 
-func executablePath() (string, error) {
-	path, err := os.Executable()
-	if err != nil {
-		return "", err
+func maybeRestartInstalledService(ctx context.Context, component, path string) (bool, error) {
+	managed := path == filepath.Join("/opt", component, component) &&
+		exec.CommandContext(ctx, "systemctl", "is-active", "--quiet", component+".service").Run() == nil
+	if !managed {
+		return false, nil
 	}
-	return filepath.EvalSymlinks(path)
+	return true, restartInstalledService(ctx, component, path)
 }
 
 // restartInstalledService is used only by the interactive updater for the

@@ -11,16 +11,64 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
 )
 
-// ReleaseScript contains the equivalent release verification helpers for
-// the generated Linux and macOS bootstrap scripts.
-//
 //go:embed release.sh
-var ReleaseScript string
+var rawReleaseScript string
+
+//go:embed release.ps1
+var rawReleasePowerShellScript string
+
+// ReleaseScript contains the equivalent release verification helpers for
+// the generated Linux and macOS bootstrap scripts. Line endings are normalized
+// to LF so Windows checkouts never break POSIX shell consumers.
+var ReleaseScript = normalizeLF(rawReleaseScript)
+
+// ReleasePowerShellScript contains the equivalent release verification helpers
+// for Windows PowerShell installers and panel onboarding scripts.
+var ReleasePowerShellScript = normalizeLF(rawReleasePowerShellScript)
+
+func normalizeLF(s string) string {
+	return strings.ReplaceAll(s, "\r\n", "\n")
+}
+
+func resolveGHBinary() string {
+	return resolveGHBinaryForOS(runtime.GOOS, exec.LookPath, os.Getenv, os.Stat)
+}
+
+func resolveGHBinaryForOS(
+	goos string,
+	lookPath func(string) (string, error),
+	getenv func(string) string,
+	stat func(string) (os.FileInfo, error),
+) string {
+	if p, err := lookPath("gh"); err == nil && p != "" {
+		return p
+	}
+	if goos == "windows" {
+		seen := make(map[string]struct{}, 3)
+		for _, envKey := range []string{"ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"} {
+			base := strings.TrimSpace(getenv(envKey))
+			if base == "" {
+				continue
+			}
+			candidate := filepath.Join(base, "GitHub CLI", "gh.exe")
+			norm := strings.ToLower(candidate)
+			if _, dup := seen[norm]; dup {
+				continue
+			}
+			seen[norm] = struct{}{}
+			if info, err := stat(candidate); err == nil && !info.IsDir() {
+				return candidate
+			}
+		}
+	}
+	return "gh"
+}
 
 const (
 	releaseManifest = "release-manifest.txt"
@@ -57,10 +105,12 @@ func fetchVerifiedDigest(ctx context.Context, base, tag, asset string) (assetDig
 	verifyCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	manifest := filepath.Join(dir, releaseManifest)
-	cmd := exec.CommandContext(verifyCtx, "gh", "attestation", "verify", manifest,
+	ghBin := resolveGHBinary()
+	cmd := exec.CommandContext(verifyCtx, ghBin, "attestation", "verify", manifest,
 		"--hostname", "github.com", "--repo", GitHubRepo, "--bundle", filepath.Join(dir, releaseBundle),
 		"--signer-workflow", GitHubRepo+"/.github/workflows/release.yml",
 		"--source-ref", "refs/tags/"+tag, "--deny-self-hosted-runners")
+	cmd.Env = append(os.Environ(), "GH_PROMPT_DISABLED=1")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return assetDigest{}, fmt.Errorf("release attestation verification (GitHub CLI required): %w: %s", err, out)
 	}
