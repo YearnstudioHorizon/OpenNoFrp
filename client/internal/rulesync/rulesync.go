@@ -1,13 +1,12 @@
-//go:build linux || darwin
-
 // Package rulesync 是 Client 端针对 Server 推送的转发规则的本地协调器。
 // 每次握手之后以及面板侧每次修改规则之后，Client 都会从 Server 收到一条
 // 完整的 RulesSnapshot 消息，并根据每个流的元数据中携带的规则 ID，把传入的
 // 连接流分发到正确的本地端点。
 //
-// 平台差异由 spoofer_linux.go 和 spoofer_darwin.go 实现：
+// 平台差异由 spoofer_linux.go、spoofer_darwin.go 和 spoofer_windows.go 实现：
 // Linux 依据对本地目标端口归属者的探测结果，在宿主机或容器 netns 中使用
-// TPROXY 式伪造源地址拨号以保留真实源 IP；macOS 使用 utun 和 PF 保留源 IP。
+// TPROXY 式伪造源地址拨号以保留真实源 IP；macOS 使用 utun 和 PF 保留源 IP；
+// Windows 使用 Wintun + gVisor 用户态协议栈保留 TCP 源 IP。
 package rulesync
 
 import (
