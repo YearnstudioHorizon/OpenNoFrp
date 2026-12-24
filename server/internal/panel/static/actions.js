@@ -50,9 +50,17 @@ if (updateButton) updateButton.addEventListener('click', async function () {
         link.href = url.href; link.target = '_blank'; link.rel = 'noopener noreferrer'; link.textContent = '查看更新说明';
         box.append(link);
       }
-      const command = document.createElement('code');
-      command.textContent = 'sudo opennofrp-server update';
-      box.append(document.createTextNode(' · 更新命令：'), command);
+      const unixCommand = document.createElement('code');
+      unixCommand.textContent = 'sudo opennofrp-server update';
+      const winCommand = document.createElement('code');
+      winCommand.textContent = 'opennofrp-server.exe update';
+      box.append(
+        document.createTextNode(' · 更新命令：'),
+        unixCommand,
+        document.createTextNode('（Linux / macOS）或 '),
+        winCommand,
+        document.createTextNode('（Windows 管理员）')
+      );
     }
   } catch (error) { box.className = 'alert alert-err'; box.textContent = '检查更新失败：' + error.message; }
   finally { box.style.display = 'block'; updateButton.disabled = false; updateButton.textContent = '检查更新'; }

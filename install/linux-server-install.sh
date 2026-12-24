@@ -188,7 +188,7 @@ chmod 0755 "$STAGE_SERVER"
 
 # Cache only client binaries that match the same signed release manifest.
 if [ -n "${RELEASE_TAG:-}" ]; then
-  for platform in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64; do
+  for platform in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 windows-amd64.exe windows-arm64.exe; do
     asset="opennofrp-client-$platform"
     download_release_asset "$asset" "$STAGE_CLIENT_DIR/$asset" || warn "无法缓存 $asset"
   done

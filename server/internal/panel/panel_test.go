@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -212,7 +213,238 @@ func TestHTTPPanelLoginAndManualOnboarding(t *testing.T) {
 			t.Fatalf("manual config is missing %q (HTTP %d)", want, resp.StatusCode)
 		}
 	}
-	if strings.Contains(page, "/install_client.sh?token=") {
+	if strings.Contains(page, "/install_client.sh?token=") ||
+		strings.Contains(page, "/install_client.ps1?token=") ||
+		strings.Contains(page, "installcmd-windows") {
 		t.Fatal("HTTP onboarding returned an executable bootstrap command")
+	}
+}
+
+func assertPowerShellAST(t *testing.T, name, script string) {
+	t.Helper()
+	if strings.TrimSpace(script) == "" {
+		t.Fatalf("%s is empty", name)
+	}
+	for i := 0; i < len(script); i++ {
+		if script[i] > 127 {
+			t.Fatalf("%s contains non-ASCII byte 0x%02x at offset %d (unsafe in PowerShell 5.1 without BOM)", name, script[i], i)
+		}
+	}
+	psExe, err := exec.LookPath("powershell.exe")
+	if err != nil {
+		return
+	}
+	dir := t.TempDir()
+	scriptPath := filepath.Join(dir, "target.ps1")
+	if err := os.WriteFile(scriptPath, []byte(script), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	checker := `
+param([string]$Path)
+$ErrorActionPreference = 'Stop'
+$content = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::ASCII)
+$tokens = $null
+$errors = $null
+[void][System.Management.Automation.Language.Parser]::ParseInput($content, [ref]$tokens, [ref]$errors)
+if ($errors -and $errors.Count -gt 0) {
+    $errors | ForEach-Object { Write-Error $_.ToString() }
+    exit 1
+}
+Write-Output 'AST_OK'
+`
+	checkerPath := filepath.Join(dir, "check_ast.ps1")
+	if err := os.WriteFile(checkerPath, []byte(checker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command(psExe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", checkerPath, "-Path", scriptPath).CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "AST_OK") {
+		t.Fatalf("%s failed PowerShell AST check: err=%v output=%s", name, err, string(out))
+	}
+}
+
+func TestEscapePowerShellSingleQuote(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"", "''"},
+		{"panel.example.test", "'panel.example.test'"},
+		{"a'b'c", "'a''b''c'"},
+		{"$env:TEMP `\"$(whoami)\"", "'$env:TEMP `\"$(whoami)\"'"},
+	}
+	for _, tc := range cases {
+		if got := escapePowerShellSingleQuote(tc.in); got != tc.want {
+			t.Errorf("escapePowerShellSingleQuote(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	cmd := bootstrapPowerShellCommand("https://panel.example.test/install_client.ps1?token=abc'def")
+	if !strings.Contains(cmd, "'https://panel.example.test/install_client.ps1?token=abc''def'") {
+		t.Fatalf("bootstrapPowerShellCommand did not safely escape single quote: %s", cmd)
+	}
+	assertPowerShellAST(t, "bootstrapPowerShellCommand", cmd)
+}
+
+func TestHTTPSOnboardingProvidesWindowsCommand(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "https-panel.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.CreateAdmin(ctx, "admin", "pass1234"); err != nil {
+		t.Fatal(err)
+	}
+	fp := "SHA256" + strings.Repeat(":AB", 32)
+	p := New(st, slog.New(slog.NewTextHandler(io.Discard, nil)), nil, "https://panel.example.test", "", 17000, fp, "")
+	p.TrustedProxies, _ = listener.ParseTrustedProxies("127.0.0.1/32")
+	handler := p.Handler()
+
+	// Login over trusted HTTPS proxy.
+	loginReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/login", strings.NewReader(url.Values{"username": {"admin"}, "password": {"pass1234"}}.Encode()))
+	loginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	loginReq.Header.Set("X-Forwarded-Proto", "https")
+	loginReq.RemoteAddr = "127.0.0.1:15101"
+	loginResp := httptest.NewRecorder()
+	handler.ServeHTTP(loginResp, loginReq)
+	var cookie *http.Cookie
+	for _, c := range loginResp.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			cookie = c
+			break
+		}
+	}
+	if cookie == nil || !cookie.Secure {
+		t.Fatalf("expected Secure session cookie over HTTPS, got %#v", cookie)
+	}
+
+	// Fetch /onboard to obtain CSRF token.
+	onboardReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/onboard", nil)
+	onboardReq.Header.Set("X-Forwarded-Proto", "https")
+	onboardReq.RemoteAddr = "127.0.0.1:15102"
+	onboardReq.AddCookie(cookie)
+	onboardResp := httptest.NewRecorder()
+	handler.ServeHTTP(onboardResp, onboardReq)
+	match := csrfRe.FindStringSubmatch(onboardResp.Body.String())
+	if onboardResp.Code != http.StatusOK || match == nil {
+		t.Fatalf("GET /onboard failed: code=%d", onboardResp.Code)
+	}
+
+	// Generate one-time token and verify both Unix and Windows commands are rendered.
+	tokReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/register-token", strings.NewReader(url.Values{"csrf_token": {match[1]}, "label": {"win-box"}}.Encode()))
+	tokReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	tokReq.Header.Set("X-Forwarded-Proto", "https")
+	tokReq.RemoteAddr = "127.0.0.1:15103"
+	tokReq.AddCookie(cookie)
+	tokResp := httptest.NewRecorder()
+	handler.ServeHTTP(tokResp, tokReq)
+	page := tokResp.Body.String()
+	for _, want := range []string{
+		"/install_client.sh?token=",
+		"/install_client.ps1?token=",
+		`id="installcmd-windows"`,
+		"Invoke-WebRequest",
+		"finally",
+	} {
+		if tokResp.Code != http.StatusOK || !strings.Contains(page, want) {
+			t.Fatalf("HTTPS onboarding missing %q (HTTP %d)", want, tokResp.Code)
+		}
+	}
+}
+
+func TestClientBootstrapPowerShellScript(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "onboard-ps1.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	realFP := "SHA256" + strings.Repeat(":AB", 32)
+	attackerFP := "SHA256" + strings.Repeat(":00", 32)
+	p := New(st, slog.New(slog.NewTextHandler(io.Discard, nil)), nil, "https://panel.example.test", "", 17000, realFP, "")
+	p.TrustedProxies, _ = listener.ParseTrustedProxies("127.0.0.1/32")
+	handler := p.Handler()
+
+	token, err := st.CreateRegisterToken(ctx, "win-client", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Valid HTTPS request with attacker-supplied query fingerprint: must use server's real fingerprint.
+	req := httptest.NewRequest(http.MethodGet, "https://panel.example.test/install_client.ps1?token="+token.Token+"&fingerprint="+attackerFP, nil)
+	resp := httptest.NewRecorder()
+	handler.ServeHTTP(resp, req)
+	script := resp.Body.String()
+	if resp.Code != http.StatusOK {
+		t.Fatalf("GET /install_client.ps1 = %d, want 200: %s", resp.Code, script)
+	}
+	for _, want := range []string{
+		"$ServerHost = 'panel.example.test'",
+		"$ServerPort = 17000",
+		"$Token = '" + token.Token + "'",
+		"$Fingerprint = '" + realFP + "'",
+		"$BaseUrl = 'https://panel.example.test'",
+		"Invoke-OpenNoFrpVerifiedDownload",
+		"gh attestation verify",
+		"OpenNoFrpClient",
+		"icacls.exe",
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("generated PowerShell install script missing %q", want)
+		}
+	}
+	if strings.Contains(script, attackerFP) {
+		t.Fatal("generated PowerShell install script trusted attacker-supplied query fingerprint")
+	}
+	assertPowerShellAST(t, "install_client.ps1", script)
+
+	// 2. Non-HTTPS request is rejected.
+	httpReq := httptest.NewRequest(http.MethodGet, "http://panel.example.test/install_client.ps1?token="+token.Token, nil)
+	httpReq.RemoteAddr = "127.0.0.1:15104"
+	httpResp := httptest.NewRecorder()
+	handler.ServeHTTP(httpResp, httpReq)
+	if httpResp.Code != http.StatusForbidden {
+		t.Fatalf("plaintext GET /install_client.ps1 = %d, want 403", httpResp.Code)
+	}
+
+	// 3. Invalid token format is rejected with 400.
+	badReq := httptest.NewRequest(http.MethodGet, "https://panel.example.test/install_client.ps1?token=bad..token!", nil)
+	badResp := httptest.NewRecorder()
+	handler.ServeHTTP(badResp, badReq)
+	if badResp.Code != http.StatusBadRequest {
+		t.Fatalf("bad token format = %d, want 400", badResp.Code)
+	}
+
+	// 4. Unknown token is rejected with 403.
+	unknownReq := httptest.NewRequest(http.MethodGet, "https://panel.example.test/install_client.ps1?token=unknownToken123456", nil)
+	unknownResp := httptest.NewRecorder()
+	handler.ServeHTTP(unknownResp, unknownReq)
+	if unknownResp.Code != http.StatusForbidden {
+		t.Fatalf("unknown token = %d, want 403", unknownResp.Code)
+	}
+
+	// 5. Consumed token is rejected with 403.
+	if _, err := st.ConsumeRegisterToken(ctx, token.Token, "client-1"); err != nil {
+		t.Fatalf("ConsumeRegisterToken failed: %v", err)
+	}
+	usedReq := httptest.NewRequest(http.MethodGet, "https://panel.example.test/install_client.ps1?token="+token.Token, nil)
+	usedResp := httptest.NewRecorder()
+	handler.ServeHTTP(usedResp, usedReq)
+	if usedResp.Code != http.StatusForbidden {
+		t.Fatalf("consumed token = %d, want 403", usedResp.Code)
+	}
+}
+
+func TestWindowsInstallScriptsAST(t *testing.T) {
+	scripts := []string{
+		filepath.Join("..", "..", "..", "install", "windows-client-install.ps1"),
+		filepath.Join("..", "..", "..", "install", "windows-client-uninstall.ps1"),
+	}
+	for _, relPath := range scripts {
+		data, err := os.ReadFile(relPath)
+		if err != nil {
+			t.Fatalf("read %s: %v", relPath, err)
+		}
+		assertPowerShellAST(t, filepath.Base(relPath), string(data))
 	}
 }
