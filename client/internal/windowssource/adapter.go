@@ -164,10 +164,20 @@ type mibIPForwardRow2 struct {
 }
 
 type adapterHandle struct {
-	device tun.Device
-	name   string
-	luid   uint64
-	prefix netip.Prefix
+	device            tun.Device
+	name              string
+	luid              uint64
+	prefix            netip.Prefix
+	firewallRuleOwned bool
+}
+
+func cleanupAdapterOnErr(firewallRuleOwned bool, removeRule func() error, closeDevice func() error) {
+	if firewallRuleOwned && removeRule != nil {
+		_ = removeRule()
+	}
+	if closeDevice != nil {
+		_ = closeDevice()
+	}
 }
 
 func setupAdapter(stateDir string, logger *slog.Logger) (*adapterHandle, error) {
@@ -189,9 +199,9 @@ func setupAdapter(stateDir string, logger *slog.Logger) (*adapterHandle, error) 
 		return nil, fmt.Errorf("create Wintun adapter %s: %w", name, err)
 	}
 
+	firewallRuleOwned := false
 	cleanupOnErr := func() {
-		_ = removeFirewallRule()
-		_ = device.Close()
+		cleanupAdapterOnErr(firewallRuleOwned, removeFirewallRule, device.Close)
 	}
 
 	native, ok := device.(*tun.NativeTun)
@@ -222,6 +232,7 @@ func setupAdapter(stateDir string, logger *slog.Logger) (*adapterHandle, error) 
 		cleanupOnErr()
 		return nil, fmt.Errorf("configure firewall rule %s: %w", FirewallRuleName, err)
 	}
+	firewallRuleOwned = true
 
 	if logger != nil {
 		logger.Info("Windows source-IP Wintun adapter ready",
@@ -232,10 +243,11 @@ func setupAdapter(stateDir string, logger *slog.Logger) (*adapterHandle, error) 
 		)
 	}
 	return &adapterHandle{
-		device: device,
-		name:   name,
-		luid:   luid,
-		prefix: prefix,
+		device:            device,
+		name:              name,
+		luid:              luid,
+		prefix:            prefix,
+		firewallRuleOwned: firewallRuleOwned,
 	}, nil
 }
 

@@ -5,14 +5,16 @@
 #   1. Stops and uninstalls the OpenNoFrpClient Windows service
 #   2. Deletes ONLY the named Windows Firewall rule "OpenNoFrp-Inbound" if present
 #      (never resets or touches any other firewall rules)
-#   3. Removes InstallDir only after verifying it is not a root/system/reparse-point
-#      directory and contains the opennofrp-client.exe marker binary
-#   4. Preserves DataDir (client.toml, credentials, state) by default unless -PurgeConfig is set
+#   3. Removes ONLY whitelisted OpenNoFrp files in InstallDir after verifying it is not
+#      a root/system/reparse-point directory and contains a valid marker binary; removes
+#      InstallDir only when empty (never uses recursive directory removal)
+#   4. Preserves DataDir (client.toml, credentials, state) by default unless -PurgeConfig
+#      is set, in which case only whitelisted OpenNoFrp data files/subdirectories are removed
 
 [CmdletBinding()]
 param(
-    [string]$InstallDir = $(if ($env:ProgramFiles) { Join-Path $env:ProgramFiles 'OpenNoFrp\client' } else { 'C:\Program Files\OpenNoFrp\client' }),
-    [string]$DataDir = $(if ($env:ProgramData) { Join-Path $env:ProgramData 'OpenNoFrp\client' } else { 'C:\ProgramData\OpenNoFrp\client' }),
+    [string]$InstallDir = $(if (-not [string]::IsNullOrWhiteSpace($env:ProgramW6432)) { Join-Path $env:ProgramW6432 'OpenNoFrp\client' } elseif (-not [string]::IsNullOrWhiteSpace($env:ProgramFiles)) { Join-Path $env:ProgramFiles 'OpenNoFrp\client' } else { 'C:\Program Files\OpenNoFrp\client' }),
+    [string]$DataDir = $(if (-not [string]::IsNullOrWhiteSpace($env:ProgramData)) { Join-Path $env:ProgramData 'OpenNoFrp\client' } elseif (-not [string]::IsNullOrWhiteSpace($env:ALLUSERSPROFILE)) { Join-Path $env:ALLUSERSPROFILE 'OpenNoFrp\client' } else { 'C:\ProgramData\OpenNoFrp\client' }),
     [string]$ServiceName = 'OpenNoFrpClient',
     [switch]$PurgeConfig
 )
@@ -76,8 +78,8 @@ function Invoke-NativeCommand {
 
 function Assert-NotReparsePoint {
     param([Parameter(Mandatory = $true)][string]$Path)
-    if (Test-Path -LiteralPath $Path) {
-        $item = Get-Item -LiteralPath $Path -Force
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if ($null -ne $item) {
         if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
             throw "Refusing symbolic link or reparse point: $Path"
         }
@@ -92,18 +94,42 @@ function Resolve-SafeDirectoryPath {
     if ([string]::IsNullOrWhiteSpace($Path)) {
         throw "$Label path must not be empty."
     }
-    $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
-    $root = [System.IO.Path]::GetPathRoot($full).TrimEnd('\')
+    if ($Path -match '^\\\\[.?]\\') {
+        throw "Refusing device path for ${Label}: $Path"
+    }
+    $resolvedPsPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    $fullRaw = [System.IO.Path]::GetFullPath($resolvedPsPath)
+    $full = $fullRaw.TrimEnd('\', '/')
+    $root = [System.IO.Path]::GetPathRoot($fullRaw).TrimEnd('\', '/')
     if ([string]::IsNullOrWhiteSpace($full) -or $full -ieq $root) {
         throw "Refusing root directory for ${Label}: $full"
     }
 
+    $winDirSpecial = ''
+    try {
+        $winDirSpecial = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::Windows)
+    } catch {
+        $winDirSpecial = ''
+    }
+    foreach ($sysRoot in @($env:SystemRoot, $env:windir, $winDirSpecial)) {
+        if ([string]::IsNullOrWhiteSpace($sysRoot)) {
+            continue
+        }
+        $normSysRoot = [System.IO.Path]::GetFullPath($sysRoot).TrimEnd('\', '/')
+        if ($full -ieq $normSysRoot -or $full.StartsWith($normSysRoot + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Refusing Windows system directory for ${Label}: $full"
+        }
+    }
+
     $forbidden = @(
         $env:SystemRoot,
+        $env:windir,
+        $winDirSpecial,
         $env:ProgramFiles,
         $env:ProgramW6432,
         ${env:ProgramFiles(x86)},
         $env:ProgramData,
+        $env:ALLUSERSPROFILE,
         $env:USERPROFILE,
         $env:PUBLIC,
         $env:TEMP,
@@ -114,7 +140,7 @@ function Resolve-SafeDirectoryPath {
         if ([string]::IsNullOrWhiteSpace($dir)) {
             continue
         }
-        $normForbidden = [System.IO.Path]::GetFullPath($dir).TrimEnd('\')
+        $normForbidden = [System.IO.Path]::GetFullPath($dir).TrimEnd('\', '/')
         if ($full -ieq $normForbidden) {
             throw "Refusing system directory for ${Label}: $full"
         }
@@ -122,10 +148,74 @@ function Resolve-SafeDirectoryPath {
 
     Assert-NotReparsePoint -Path $full
     $parent = Split-Path -Path $full -Parent
-    if (-not [string]::IsNullOrWhiteSpace($parent) -and ($parent.TrimEnd('\') -ine $root)) {
+    if (-not [string]::IsNullOrWhiteSpace($parent) -and ($parent.TrimEnd('\', '/') -ine $root)) {
         Assert-NotReparsePoint -Path $parent
     }
     return $full
+}
+
+function Remove-ManagedFileSafe {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [int]$MaxAttempts = 5,
+        [int]$DelayMs = 500
+    )
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if ($null -eq $item) {
+        return $false
+    }
+    Assert-NotReparsePoint -Path $Path
+    if ($item.PSIsContainer) {
+        throw "Refusing unexpected directory where managed file was expected: $Path"
+    }
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+        try {
+            Remove-Item -LiteralPath $Path -Force -ErrorAction Stop
+            return $true
+        } catch {
+            if ($attempt -eq $MaxAttempts) {
+                throw
+            }
+            Start-Sleep -Milliseconds $DelayMs
+        }
+    }
+    return $false
+}
+
+function Remove-EmptyDirectorySafe {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [int]$MaxAttempts = 5,
+        [int]$DelayMs = 500
+    )
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) {
+        return $false
+    }
+    Assert-NotReparsePoint -Path $Path
+    $remaining = @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop)
+    if ($remaining.Count -gt 0) {
+        return $false
+    }
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+        try {
+            Assert-NotReparsePoint -Path $Path
+            [System.IO.Directory]::Delete($Path, $false)
+            return $true
+        } catch {
+            if (-not (Test-Path -LiteralPath $Path -PathType Container)) {
+                return $true
+            }
+            $curRemaining = @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue)
+            if ($curRemaining.Count -gt 0) {
+                return $false
+            }
+            if ($attempt -eq $MaxAttempts) {
+                throw
+            }
+            Start-Sleep -Milliseconds $DelayMs
+        }
+    }
+    return $false
 }
 
 function Remove-EmptyOpenNoFrpParent {
@@ -138,15 +228,102 @@ function Remove-EmptyOpenNoFrpParent {
     if ($leaf -ine 'OpenNoFrp') {
         return
     }
-    if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
-        return
-    }
-    Assert-NotReparsePoint -Path $parent
-    $remaining = @(Get-ChildItem -LiteralPath $parent -Force -ErrorAction SilentlyContinue)
-    if ($remaining.Count -eq 0) {
-        Remove-Item -LiteralPath $parent -Force
+    if (Remove-EmptyDirectorySafe -Path $parent) {
         Write-Info "Removed empty parent directory: $parent"
     }
+}
+
+function Remove-ManagedPathSafe {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][ValidateSet('InstallDir', 'DataDir')][string]$Kind
+    )
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) {
+        return $false
+    }
+    Assert-NotReparsePoint -Path $Path
+
+    if ($Kind -eq 'InstallDir') {
+        $exactInstallFiles = @(
+            'opennofrp-client.exe',
+            'opennofrp-client.exe.bak',
+            'WINTUN-LICENSE.txt',
+            'wintun.dll'
+        )
+        $children = @(Get-ChildItem -LiteralPath $Path -File -Force -ErrorAction Stop)
+        foreach ($child in $children) {
+            $isManaged = $false
+            foreach ($name in $exactInstallFiles) {
+                if ($child.Name -ieq $name) {
+                    $isManaged = $true
+                    break
+                }
+            }
+            if (-not $isManaged -and ($child.Name -imatch '^opennofrp-client\.exe\.old\..+$')) {
+                $isManaged = $true
+            }
+            if ($isManaged) {
+                Remove-ManagedFileSafe -Path $child.FullName | Out-Null
+            }
+        }
+
+        if (Remove-EmptyDirectorySafe -Path $Path) {
+            Write-Info "Removed empty install directory: $Path"
+            Remove-EmptyOpenNoFrpParent -ChildPath $Path
+            return $true
+        }
+        Write-WarnMsg "Install directory '$Path' still contains unmanaged files; leaving directory in place."
+        return $false
+    }
+
+    # Kind -eq 'DataDir'
+    foreach ($dataFile in @('client.toml', 'client_credentials.toml', 'server-pin.toml')) {
+        $targetFile = Join-Path $Path $dataFile
+        if ($null -ne (Get-Item -LiteralPath $targetFile -Force -ErrorAction SilentlyContinue)) {
+            Remove-ManagedFileSafe -Path $targetFile | Out-Null
+        }
+    }
+
+    $logsDir = Join-Path $Path 'logs'
+    if ($null -ne (Get-Item -LiteralPath $logsDir -Force -ErrorAction SilentlyContinue)) {
+        Assert-NotReparsePoint -Path $logsDir
+        if (Test-Path -LiteralPath $logsDir -PathType Container) {
+            $logFiles = @(Get-ChildItem -LiteralPath $logsDir -File -Force -ErrorAction Stop)
+            foreach ($lf in $logFiles) {
+                if (($lf.Name -imatch '^client\.log.*$') -or ($lf.Name -imatch '^update-restart\.log.*$')) {
+                    Remove-ManagedFileSafe -Path $lf.FullName | Out-Null
+                }
+            }
+            Remove-EmptyDirectorySafe -Path $logsDir | Out-Null
+        }
+    }
+
+    $driversDir = Join-Path $Path 'drivers'
+    if ($null -ne (Get-Item -LiteralPath $driversDir -Force -ErrorAction SilentlyContinue)) {
+        Assert-NotReparsePoint -Path $driversDir
+        if (Test-Path -LiteralPath $driversDir -PathType Container) {
+            $driverSubDirs = @(Get-ChildItem -LiteralPath $driversDir -Directory -Force -ErrorAction Stop)
+            foreach ($sub in $driverSubDirs) {
+                if ($sub.Name -imatch '^wintun-.+$') {
+                    Assert-NotReparsePoint -Path $sub.FullName
+                    $dllPath = Join-Path $sub.FullName 'wintun.dll'
+                    if ($null -ne (Get-Item -LiteralPath $dllPath -Force -ErrorAction SilentlyContinue)) {
+                        Remove-ManagedFileSafe -Path $dllPath | Out-Null
+                    }
+                    Remove-EmptyDirectorySafe -Path $sub.FullName | Out-Null
+                }
+            }
+            Remove-EmptyDirectorySafe -Path $driversDir | Out-Null
+        }
+    }
+
+    if (Remove-EmptyDirectorySafe -Path $Path) {
+        Write-Info "Removed empty data directory: $Path"
+        Remove-EmptyOpenNoFrpParent -ChildPath $Path
+        return $true
+    }
+    Write-WarnMsg "Data directory '$Path' still contains unmanaged files; leaving directory in place."
+    return $false
 }
 
 function Stop-OpenNoFrpService {
@@ -170,13 +347,17 @@ function Stop-OpenNoFrpService {
     }
 
     if ($svc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
-        Write-Info "Stopping Windows service '$Name'..."
-        Stop-Service -Name $Name -Force -ErrorAction SilentlyContinue
+        Write-Info "Stopping Windows service '$Name' (status=$($svc.Status))..."
         $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+        $nextStopAttempt = [DateTime]::MinValue
         while ((Get-Date) -lt $deadline) {
             $cur = Get-Service -Name $Name -ErrorAction SilentlyContinue
             if ($null -eq $cur -or $cur.Status -eq [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
                 break
+            }
+            if ($cur.Status -ne [System.ServiceProcess.ServiceControllerStatus]::StopPending -and (Get-Date) -ge $nextStopAttempt) {
+                Stop-Service -Name $Name -Force -ErrorAction SilentlyContinue
+                $nextStopAttempt = (Get-Date).AddSeconds(2)
             }
             Start-Sleep -Milliseconds 250
         }
@@ -198,16 +379,38 @@ function Stop-OpenNoFrpService {
     return $true
 }
 
+function Test-SafeInstallDir {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    Assert-NotReparsePoint -Path $Path
+    foreach ($marker in @('opennofrp-client.exe', 'opennofrp-client.exe.bak')) {
+        $candidate = Join-Path $Path $marker
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            Assert-NotReparsePoint -Path $candidate
+            return $true
+        }
+    }
+    return $false
+}
+
 function Test-SafeDataDirForPurge {
     param([Parameter(Mandatory = $true)][string]$Path)
-    $leaf = Split-Path -Path $Path -Leaf
-    $parentLeaf = Split-Path -Path (Split-Path -Path $Path -Parent) -Leaf
-    if (($leaf -ieq 'client' -and $parentLeaf -ieq 'OpenNoFrp') -or ($leaf -ieq 'OpenNoFrp')) {
-        return $true
-    }
-    foreach ($marker in @('client.toml', 'client_credentials.toml', 'opennofrp-client.log')) {
-        if (Test-Path -LiteralPath (Join-Path $Path $marker) -PathType Leaf) {
+    Assert-NotReparsePoint -Path $Path
+    foreach ($marker in @('client.toml', 'client_credentials.toml', 'server-pin.toml')) {
+        $candidate = Join-Path $Path $marker
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            Assert-NotReparsePoint -Path $candidate
             return $true
+        }
+    }
+    $logsDir = Join-Path $Path 'logs'
+    if ($null -ne (Get-Item -LiteralPath $logsDir -Force -ErrorAction SilentlyContinue)) {
+        Assert-NotReparsePoint -Path $logsDir
+        if (Test-Path -LiteralPath $logsDir -PathType Container) {
+            $clientLog = Join-Path $logsDir 'client.log'
+            if (Test-Path -LiteralPath $clientLog -PathType Leaf) {
+                Assert-NotReparsePoint -Path $clientLog
+                return $true
+            }
         }
     }
     return $false
@@ -237,21 +440,33 @@ try {
 $installDirExists = Test-Path -LiteralPath $InstallDir -PathType Container
 $binaryDest = Join-Path $InstallDir 'opennofrp-client.exe'
 $hasMarkerBinary = $false
+$hasMainBinary = $false
 
 if ($installDirExists) {
-    Assert-NotReparsePoint -Path $InstallDir
-    if (-not (Test-Path -LiteralPath $binaryDest -PathType Leaf)) {
-        Write-ErrMsg "Refusing to remove '$InstallDir': marker file 'opennofrp-client.exe' not found."
+    try {
+        if (-not (Test-SafeInstallDir -Path $InstallDir)) {
+            Write-ErrMsg "Refusing to remove '$InstallDir': marker file 'opennofrp-client.exe' (or 'opennofrp-client.exe.bak') not found."
+            exit 1
+        }
+        $hasMarkerBinary = $true
+        if (Test-Path -LiteralPath $binaryDest -PathType Leaf) {
+            Assert-NotReparsePoint -Path $binaryDest
+            $hasMainBinary = $true
+        }
+    } catch {
+        Write-ErrMsg $_.Exception.Message
         exit 1
     }
-    Assert-NotReparsePoint -Path $binaryDest
-    $hasMarkerBinary = $true
 }
 
 if ($PurgeConfig -and (Test-Path -LiteralPath $DataDir -PathType Container)) {
-    Assert-NotReparsePoint -Path $DataDir
-    if (-not (Test-SafeDataDirForPurge -Path $DataDir)) {
-        Write-ErrMsg "Refusing to purge '$DataDir': directory does not look like an OpenNoFrp client data directory."
+    try {
+        if (-not (Test-SafeDataDirForPurge -Path $DataDir)) {
+            Write-ErrMsg "Refusing to purge '$DataDir': directory does not contain recognized OpenNoFrp client marker files."
+            exit 1
+        }
+    } catch {
+        Write-ErrMsg $_.Exception.Message
         exit 1
     }
 }
@@ -263,7 +478,7 @@ try {
     $serviceFound = Stop-OpenNoFrpService -Name $ServiceName -TimeoutSeconds 20
     if ($serviceFound) {
         $uninstalled = $false
-        if ($hasMarkerBinary) {
+        if ($hasMainBinary) {
             Write-Info "Uninstalling service '$ServiceName' via opennofrp-client.exe..."
             $res = Invoke-NativeCommand -FilePath $binaryDest -Arguments @('service', 'uninstall', '-name', $ServiceName)
             if ($res.ExitCode -eq 0) {
@@ -276,7 +491,9 @@ try {
             $scExe = Get-SystemToolPath -Name 'sc.exe'
             Write-Info "Deleting service '$ServiceName' via sc.exe..."
             $scRes = Invoke-NativeCommand -FilePath $scExe -Arguments @('delete', $ServiceName)
-            if ($scRes.ExitCode -ne 0 -and $scRes.ExitCode -ne 1060) {
+            if ($scRes.ExitCode -eq 1072) {
+                Write-WarnMsg "Service '$ServiceName' is marked for deletion (exit 1072); close any open Services/MMC console to complete removal."
+            } elseif ($scRes.ExitCode -ne 0 -and $scRes.ExitCode -ne 1060) {
                 throw "sc.exe delete '$ServiceName' failed (exit $($scRes.ExitCode)): $($scRes.Output)"
             }
         }
@@ -314,38 +531,22 @@ try {
     }
 
     # ------------------------------------------------------------------
-    # 3. Remove validated InstallDir
+    # 3. Whitelist-remove managed files in InstallDir
     # ------------------------------------------------------------------
     if ($installDirExists -and $hasMarkerBinary) {
-        Write-Info "Removing install directory: $InstallDir"
-        $removed = $false
-        for ($attempt = 1; $attempt -le 5; $attempt++) {
-            try {
-                Remove-Item -LiteralPath $InstallDir -Recurse -Force -ErrorAction Stop
-                $removed = $true
-                break
-            } catch {
-                if ($attempt -eq 5) {
-                    throw
-                }
-                Start-Sleep -Milliseconds 500
-            }
-        }
-        if ($removed) {
-            Remove-EmptyOpenNoFrpParent -ChildPath $InstallDir
-        }
+        Write-Info "Removing managed OpenNoFrp files from install directory: $InstallDir"
+        Remove-ManagedPathSafe -Path $InstallDir -Kind 'InstallDir' | Out-Null
     } else {
         Write-Info "Install directory '$InstallDir' not found; skipping."
     }
 
     # ------------------------------------------------------------------
-    # 4. Preserve or purge DataDir
+    # 4. Preserve or whitelist-purge DataDir
     # ------------------------------------------------------------------
     if ($PurgeConfig) {
         if (Test-Path -LiteralPath $DataDir -PathType Container) {
-            Write-Info "-PurgeConfig specified: removing data directory $DataDir"
-            Remove-Item -LiteralPath $DataDir -Recurse -Force
-            Remove-EmptyOpenNoFrpParent -ChildPath $DataDir
+            Write-Info "-PurgeConfig specified: removing managed OpenNoFrp files from data directory $DataDir"
+            Remove-ManagedPathSafe -Path $DataDir -Kind 'DataDir' | Out-Null
         } else {
             Write-Info "Data directory '$DataDir' not found; skipping."
         }

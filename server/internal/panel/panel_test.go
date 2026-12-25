@@ -271,6 +271,11 @@ func TestEscapePowerShellSingleQuote(t *testing.T) {
 		{"panel.example.test", "'panel.example.test'"},
 		{"a'b'c", "'a''b''c'"},
 		{"$env:TEMP `\"$(whoami)\"", "'$env:TEMP `\"$(whoami)\"'"},
+		{"a\u2018b", "'a\u2018\u2018b'"},
+		{"a\u2019b", "'a\u2019\u2019b'"},
+		{"a\u201ab", "'a\u201a\u201ab'"},
+		{"a\u201bb", "'a\u201b\u201bb'"},
+		{"x\u2018\u2019\u201a\u201b; Write-Host INJECTED", "'x\u2018\u2018\u2019\u2019\u201a\u201a\u201b\u201b; Write-Host INJECTED'"},
 	}
 	for _, tc := range cases {
 		if got := escapePowerShellSingleQuote(tc.in); got != tc.want {
@@ -281,7 +286,52 @@ func TestEscapePowerShellSingleQuote(t *testing.T) {
 	if !strings.Contains(cmd, "'https://panel.example.test/install_client.ps1?token=abc''def'") {
 		t.Fatalf("bootstrapPowerShellCommand did not safely escape single quote: %s", cmd)
 	}
+	if strings.Contains(cmd, "(Get-Process -Id $PID).Path") {
+		t.Fatalf("bootstrapPowerShellCommand must not invoke (Get-Process -Id $PID).Path (incompatible with PowerShell ISE): %s", cmd)
+	}
+	if !strings.Contains(cmd, "powershell.exe -NoProfile -ExecutionPolicy Bypass -File $tmp") {
+		t.Fatalf("bootstrapPowerShellCommand missing powershell.exe invocation: %s", cmd)
+	}
 	assertPowerShellAST(t, "bootstrapPowerShellCommand", cmd)
+
+	// Verify Unicode single-quote variants cannot escape the literal in a real PowerShell parser.
+	if psExe, err := exec.LookPath("powershell.exe"); err == nil {
+		dir := t.TempDir()
+		rawVal := "u\u2018\u2019\u201a\u201b; Write-Host INJECTED"
+		escaped := escapePowerShellSingleQuote(rawVal)
+		exprFile := filepath.Join(dir, "expr.ps1")
+		// Write UTF-8 with BOM so PowerShell 5.1 reads Unicode quotes verbatim.
+		content := append([]byte{0xEF, 0xBB, 0xBF}, []byte("$x = "+escaped+"\n")...)
+		if err := os.WriteFile(exprFile, content, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		checker := `
+param([string]$Path)
+$ErrorActionPreference = 'Stop'
+$src = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
+$tokens = $null
+$errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseInput($src, [ref]$tokens, [ref]$errors)
+if ($errors -and $errors.Count -gt 0) {
+    $errors | ForEach-Object { Write-Error $_.ToString() }
+    exit 1
+}
+$stmts = @($ast.EndBlock.Statements)
+if ($stmts.Count -ne 1) {
+    Write-Error ("Expected 1 statement, got " + $stmts.Count)
+    exit 1
+}
+Write-Output 'UNICODE_QUOTE_SAFE'
+`
+		checkerPath := filepath.Join(dir, "check_unicode_quote.ps1")
+		if err := os.WriteFile(checkerPath, []byte(checker), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out, err := exec.Command(psExe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", checkerPath, "-Path", exprFile).CombinedOutput()
+		if err != nil || !strings.Contains(string(out), "UNICODE_QUOTE_SAFE") {
+			t.Fatalf("Unicode single-quote escape failed PowerShell parser verification: err=%v out=%s", err, string(out))
+		}
+	}
 }
 
 func TestHTTPSOnboardingProvidesWindowsCommand(t *testing.T) {
@@ -388,13 +438,28 @@ func TestClientBootstrapPowerShellScript(t *testing.T) {
 		"gh attestation verify",
 		"OpenNoFrpClient",
 		"icacls.exe",
+		"$env:OPENNOFRP_INSTALL_DIR",
+		"$env:OPENNOFRP_DATA_DIR",
+		"$env:ProgramW6432",
+		"GetUnresolvedProviderPathFromPSPath",
+		"Resolve-SafeDirectoryPath",
+		"StartsWith($normSysRoot",
+		"Join-Path $DataDir ('client_credentials.toml' + $backupSuffix)",
 	} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("generated PowerShell install script missing %q", want)
 		}
 	}
-	if strings.Contains(script, attackerFP) {
-		t.Fatal("generated PowerShell install script trusted attacker-supplied query fingerprint")
+	for _, forbidden := range []string{
+		attackerFP,
+		"(Get-Process -Id $PID).Path",
+		"Join-Path $TmpDir 'client_credentials.toml",
+		"Join-Path $TmpDir 'client.toml",
+		"if (-not $serviceExists)",
+	} {
+		if strings.Contains(script, forbidden) {
+			t.Fatalf("generated PowerShell install script contains forbidden pattern %q", forbidden)
+		}
 	}
 	assertPowerShellAST(t, "install_client.ps1", script)
 
@@ -436,15 +501,59 @@ func TestClientBootstrapPowerShellScript(t *testing.T) {
 }
 
 func TestWindowsInstallScriptsAST(t *testing.T) {
-	scripts := []string{
-		filepath.Join("..", "..", "..", "install", "windows-client-install.ps1"),
-		filepath.Join("..", "..", "..", "install", "windows-client-uninstall.ps1"),
+	installPath := filepath.Join("..", "..", "..", "install", "windows-client-install.ps1")
+	uninstallPath := filepath.Join("..", "..", "..", "install", "windows-client-uninstall.ps1")
+
+	installBytes, err := os.ReadFile(installPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", installPath, err)
 	}
-	for _, relPath := range scripts {
-		data, err := os.ReadFile(relPath)
-		if err != nil {
-			t.Fatalf("read %s: %v", relPath, err)
+	installScript := string(installBytes)
+	assertPowerShellAST(t, filepath.Base(installPath), installScript)
+	for _, want := range []string{
+		"GetUnresolvedProviderPathFromPSPath",
+		"StartsWith($normSysRoot",
+		"$env:ProgramW6432",
+		"$env:ALLUSERSPROFILE",
+		"$scriptParent = Split-Path -Path $PSScriptRoot -Parent",
+		"if ($code -in @(301, 302, 303, 307, 308))",
+		"$needsStop = $serviceExists -and ($svcInfo.State -ine 'Stopped')",
+	} {
+		if !strings.Contains(installScript, want) {
+			t.Fatalf("windows-client-install.ps1 missing expected fix %q", want)
 		}
-		assertPowerShellAST(t, filepath.Base(relPath), string(data))
+	}
+	if strings.Contains(installScript, "if (-not $serviceExists)") {
+		t.Fatal("windows-client-install.ps1 must invoke 'service install' even when service already exists")
+	}
+
+	uninstallBytes, err := os.ReadFile(uninstallPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", uninstallPath, err)
+	}
+	uninstallScript := string(uninstallBytes)
+	assertPowerShellAST(t, filepath.Base(uninstallPath), uninstallScript)
+	for _, want := range []string{
+		"GetUnresolvedProviderPathFromPSPath",
+		"StartsWith($normSysRoot",
+		"$env:ProgramW6432",
+		"Remove-ManagedPathSafe",
+		"Test-SafeInstallDir",
+		"server-pin.toml",
+		"'client.log'",
+		"$scRes.ExitCode -eq 1072",
+	} {
+		if !strings.Contains(uninstallScript, want) {
+			t.Fatalf("windows-client-uninstall.ps1 missing expected fix %q", want)
+		}
+	}
+	for _, forbidden := range []string{
+		"-Recurse",
+		"$leaf -ieq 'OpenNoFrp'",
+		"opennofrp-client.log",
+	} {
+		if strings.Contains(uninstallScript, forbidden) {
+			t.Fatalf("windows-client-uninstall.ps1 contains forbidden pattern %q", forbidden)
+		}
 	}
 }

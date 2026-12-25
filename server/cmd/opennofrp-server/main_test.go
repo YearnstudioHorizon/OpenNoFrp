@@ -89,6 +89,16 @@ func TestEnsureAdminSeededWritesRestrictedPasswordFile(t *testing.T) {
 	if !strings.Contains(content, "username=admin") || !strings.Contains(content, "password=") {
 		t.Fatalf("unexpected password file content: %q", content)
 	}
+	// Verify no temporary secret files were left behind.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".tmp") {
+			t.Fatalf("unexpected leftover temp file: %s", e.Name())
+		}
+	}
 }
 
 func TestReserveHostSSHPorts(t *testing.T) {
@@ -143,6 +153,19 @@ func TestReserveHostSSHPorts(t *testing.T) {
 		}
 		if _, ok := ports2[2222]; !ok {
 			t.Fatalf("expected custom sshd port 2222 to be reserved, got %v", ports2)
+		}
+
+		// Case 3: ProgramData empty -> falls back to ALLUSERSPROFILE, then SystemDrive.
+		allUsersDir := t.TempDir()
+		t.Setenv("ProgramData", "")
+		t.Setenv("ALLUSERSPROFILE", allUsersDir)
+		t.Setenv("SystemDrive", `E:`)
+		if got, want := sshdConfigPath(), filepath.Join(allUsersDir, "ssh", "sshd_config"); got != want {
+			t.Fatalf("ALLUSERSPROFILE fallback sshdConfigPath() = %q, want %q", got, want)
+		}
+		t.Setenv("ALLUSERSPROFILE", "")
+		if got, want := sshdConfigPath(), `E:\ProgramData\ssh\sshd_config`; got != want {
+			t.Fatalf("SystemDrive fallback sshdConfigPath() = %q, want %q", got, want)
 		}
 		return
 	}

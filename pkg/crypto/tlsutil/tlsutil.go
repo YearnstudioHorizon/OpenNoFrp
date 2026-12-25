@@ -123,17 +123,16 @@ func LoadOrCreateCert(certPath, keyPath string, hosts []string) (tls.Certificate
 	_, keyErr := os.Stat(keyPath)
 
 	if os.IsNotExist(certErr) || os.IsNotExist(keyErr) {
-		// 创建父目录
+		// 创建父目录：先对私钥目录调用 EnsurePrivateDir（仅新建目录时收敛 ACL，不破坏已有共享目录）
 		certDir := filepath.Dir(certPath)
 		keyDir := filepath.Dir(keyPath)
-		if err := os.MkdirAll(certDir, 0o700); err != nil {
-			return tls.Certificate{}, "", fmt.Errorf("tlsutil: 创建证书目录失败: %w", err)
+		if err := winsec.EnsurePrivateDir(keyDir); err != nil {
+			return tls.Certificate{}, "", fmt.Errorf("tlsutil: 创建或收敛私钥目录失败: %w", err)
 		}
-		if err := os.MkdirAll(keyDir, 0o700); err != nil {
-			return tls.Certificate{}, "", fmt.Errorf("tlsutil: 创建私钥目录失败: %w", err)
-		}
-		if err := winsec.RestrictDir(keyDir); err != nil {
-			return tls.Certificate{}, "", fmt.Errorf("tlsutil: 收敛私钥目录权限失败: %w", err)
+		if filepath.Clean(certDir) != filepath.Clean(keyDir) {
+			if err := os.MkdirAll(certDir, 0o700); err != nil {
+				return tls.Certificate{}, "", fmt.Errorf("tlsutil: 创建证书目录失败: %w", err)
+			}
 		}
 
 		certPEM, keyPEM, fp, err := GenerateSelfSignedCert(hosts)

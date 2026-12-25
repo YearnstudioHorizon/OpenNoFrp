@@ -21,8 +21,8 @@ param(
     [switch]$Download,
     [string]$Tag = '',
     [string]$LocalBaseURL = '',
-    [string]$InstallDir = $(if ($env:ProgramFiles) { Join-Path $env:ProgramFiles 'OpenNoFrp\client' } else { 'C:\Program Files\OpenNoFrp\client' }),
-    [string]$DataDir = $(if ($env:ProgramData) { Join-Path $env:ProgramData 'OpenNoFrp\client' } else { 'C:\ProgramData\OpenNoFrp\client' }),
+    [string]$InstallDir = $(if (-not [string]::IsNullOrWhiteSpace($env:ProgramW6432)) { Join-Path $env:ProgramW6432 'OpenNoFrp\client' } elseif (-not [string]::IsNullOrWhiteSpace($env:ProgramFiles)) { Join-Path $env:ProgramFiles 'OpenNoFrp\client' } else { 'C:\Program Files\OpenNoFrp\client' }),
+    [string]$DataDir = $(if (-not [string]::IsNullOrWhiteSpace($env:ProgramData)) { Join-Path $env:ProgramData 'OpenNoFrp\client' } elseif (-not [string]::IsNullOrWhiteSpace($env:ALLUSERSPROFILE)) { Join-Path $env:ALLUSERSPROFILE 'OpenNoFrp\client' } else { 'C:\ProgramData\OpenNoFrp\client' }),
     [string]$ServiceName = 'OpenNoFrpClient',
     [int]$HealthCheckSeconds = 8
 )
@@ -84,8 +84,8 @@ function Invoke-NativeCommand {
 
 function Assert-NotReparsePoint {
     param([Parameter(Mandatory = $true)][string]$Path)
-    if (Test-Path -LiteralPath $Path) {
-        $item = Get-Item -LiteralPath $Path -Force
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if ($null -ne $item) {
         if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
             throw "Refusing symbolic link or reparse point: $Path"
         }
@@ -100,18 +100,42 @@ function Resolve-SafeDirectoryPath {
     if ([string]::IsNullOrWhiteSpace($Path)) {
         throw "$Label path must not be empty."
     }
-    $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
-    $root = [System.IO.Path]::GetPathRoot($full).TrimEnd('\')
+    if ($Path -match '^\\\\[.?]\\') {
+        throw "Refusing device path for ${Label}: $Path"
+    }
+    $resolvedPsPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    $fullRaw = [System.IO.Path]::GetFullPath($resolvedPsPath)
+    $full = $fullRaw.TrimEnd('\', '/')
+    $root = [System.IO.Path]::GetPathRoot($fullRaw).TrimEnd('\', '/')
     if ([string]::IsNullOrWhiteSpace($full) -or $full -ieq $root) {
         throw "Refusing root directory for ${Label}: $full"
     }
 
+    $winDirSpecial = ''
+    try {
+        $winDirSpecial = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::Windows)
+    } catch {
+        $winDirSpecial = ''
+    }
+    foreach ($sysRoot in @($env:SystemRoot, $env:windir, $winDirSpecial)) {
+        if ([string]::IsNullOrWhiteSpace($sysRoot)) {
+            continue
+        }
+        $normSysRoot = [System.IO.Path]::GetFullPath($sysRoot).TrimEnd('\', '/')
+        if ($full -ieq $normSysRoot -or $full.StartsWith($normSysRoot + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Refusing Windows system directory for ${Label}: $full"
+        }
+    }
+
     $forbidden = @(
         $env:SystemRoot,
+        $env:windir,
+        $winDirSpecial,
         $env:ProgramFiles,
         $env:ProgramW6432,
         ${env:ProgramFiles(x86)},
         $env:ProgramData,
+        $env:ALLUSERSPROFILE,
         $env:USERPROFILE,
         $env:PUBLIC,
         $env:TEMP,
@@ -122,7 +146,7 @@ function Resolve-SafeDirectoryPath {
         if ([string]::IsNullOrWhiteSpace($dir)) {
             continue
         }
-        $normForbidden = [System.IO.Path]::GetFullPath($dir).TrimEnd('\')
+        $normForbidden = [System.IO.Path]::GetFullPath($dir).TrimEnd('\', '/')
         if ($full -ieq $normForbidden) {
             throw "Refusing system directory for ${Label}: $full"
         }
@@ -130,7 +154,7 @@ function Resolve-SafeDirectoryPath {
 
     Assert-NotReparsePoint -Path $full
     $parent = Split-Path -Path $full -Parent
-    if (-not [string]::IsNullOrWhiteSpace($parent) -and ($parent.TrimEnd('\') -ine $root)) {
+    if (-not [string]::IsNullOrWhiteSpace($parent) -and ($parent.TrimEnd('\', '/') -ine $root)) {
         Assert-NotReparsePoint -Path $parent
     }
     return $full
@@ -218,20 +242,25 @@ function Stop-OpenNoFrpService {
         return
     }
     $oldPid = $info.ProcessId
-    if ($info.State -ne 'Stopped') {
-        Stop-Service -Name $Name -Force -ErrorAction SilentlyContinue
-    }
-
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $nextStopAttempt = [DateTime]::MinValue
     while ((Get-Date) -lt $deadline) {
         $cur = Get-OpenNoFrpServiceInfo -Name $Name
-        if ($null -eq $cur -or $cur.State -eq 'Stopped') {
+        if ($null -eq $cur -or $cur.State -ieq 'Stopped') {
             break
+        }
+        if ($cur.ProcessId -gt 0) {
+            $oldPid = $cur.ProcessId
+        }
+        $isStopPending = ($cur.State -ieq 'StopPending' -or $cur.State -ieq 'Stop Pending')
+        if (-not $isStopPending -and (Get-Date) -ge $nextStopAttempt) {
+            Stop-Service -Name $Name -Force -ErrorAction SilentlyContinue
+            $nextStopAttempt = (Get-Date).AddSeconds(2)
         }
         Start-Sleep -Milliseconds 250
     }
     $final = Get-OpenNoFrpServiceInfo -Name $Name
-    if ($null -ne $final -and $final.State -ne 'Stopped') {
+    if ($null -ne $final -and $final.State -ine 'Stopped') {
         throw "Timed out waiting for service '$Name' to stop (state=$($final.State))."
     }
 
@@ -313,9 +342,12 @@ function Test-OpenNoFrpServiceHealth {
 if (-not (Get-Command -Name 'Invoke-OpenNoFrpVerifiedDownload' -CommandType Function -ErrorAction SilentlyContinue)) {
     $repoReleaseHelper = ''
     if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) {
-        $candidateHelper = Join-Path (Split-Path -Path $PSScriptRoot -Parent) 'pkg\updater\release.ps1'
-        if (Test-Path -LiteralPath $candidateHelper -PathType Leaf) {
-            $repoReleaseHelper = $candidateHelper
+        $scriptParent = Split-Path -Path $PSScriptRoot -Parent
+        if (-not [string]::IsNullOrWhiteSpace($scriptParent)) {
+            $candidateHelper = Join-Path $scriptParent 'pkg\updater\release.ps1'
+            if (Test-Path -LiteralPath $candidateHelper -PathType Leaf) {
+                $repoReleaseHelper = $candidateHelper
+            }
         }
     }
 
@@ -409,13 +441,18 @@ if (-not (Get-Command -Name 'Invoke-OpenNoFrpVerifiedDownload' -CommandType Func
                     try {
                         $response = [System.Net.HttpWebResponse]$request.GetResponse()
                     } catch [System.Net.WebException] {
-                        if ($_.Exception.Response) {
+                        if ($_.Exception.Response -is [System.Net.HttpWebResponse]) {
                             $errResp = [System.Net.HttpWebResponse]$_.Exception.Response
                             $code = [int]$errResp.StatusCode
-                            $errResp.Dispose()
-                            throw "HTTP $code downloading $($currentUri.AbsoluteUri)"
+                            if ($code -in @(301, 302, 303, 307, 308)) {
+                                $response = $errResp
+                            } else {
+                                $errResp.Dispose()
+                                throw "HTTP $code downloading $($currentUri.AbsoluteUri)"
+                            }
+                        } else {
+                            throw
                         }
-                        throw
                     }
                     $statusCode = [int]$response.StatusCode
                     if ($statusCode -in @(301, 302, 303, 307, 308)) {
@@ -774,15 +811,16 @@ try {
             -Tag $Tag
         Write-Info "Verified '$assetName' ($($dl.Tag), $($dl.Size) bytes) from $($dl.SourceUrl)"
     } else {
-        if (-not (Test-Path -LiteralPath $BinaryPath -PathType Leaf)) {
-            throw "Binary not found at '$BinaryPath'."
+        $resolvedBinaryPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BinaryPath)
+        if (-not (Test-Path -LiteralPath $resolvedBinaryPath -PathType Leaf)) {
+            throw "Binary not found at '$resolvedBinaryPath'."
         }
-        Assert-NotReparsePoint -Path $BinaryPath
-        $srcItem = Get-Item -LiteralPath $BinaryPath -Force
+        Assert-NotReparsePoint -Path $resolvedBinaryPath
+        $srcItem = Get-Item -LiteralPath $resolvedBinaryPath -Force
         if ($srcItem.Length -le 0) {
-            throw "Binary at '$BinaryPath' is empty."
+            throw "Binary at '$resolvedBinaryPath' is empty."
         }
-        Copy-Item -LiteralPath $BinaryPath -Destination $stageBin -Force
+        Copy-Item -LiteralPath $resolvedBinaryPath -Destination $stageBin -Force
     }
 
     $verRes = Invoke-NativeCommand -FilePath $stageBin -Arguments @('version')
@@ -817,12 +855,19 @@ try {
     $isUpgrade = Test-Path -LiteralPath $binaryDest -PathType Leaf
     $svcInfo = Get-OpenNoFrpServiceInfo -Name $ServiceName
     $serviceExists = ($null -ne $svcInfo)
-    $wasRunning = $serviceExists -and ($svcInfo.State -eq 'Running' -or $svcInfo.State -eq 'StartPending')
+    $wasRunning = $serviceExists -and (
+        $svcInfo.State -ieq 'Running' -or
+        $svcInfo.State -ieq 'StartPending' -or
+        $svcInfo.State -ieq 'Start Pending' -or
+        $svcInfo.State -ieq 'ContinuePending' -or
+        $svcInfo.State -ieq 'Continue Pending'
+    )
+    $needsStop = $serviceExists -and ($svcInfo.State -ine 'Stopped')
 
     if ($isUpgrade) {
         Write-Info "Existing binary detected at $binaryDest; performing upgrade with rollback protection."
-        if ($wasRunning) {
-            Write-Info "Stopping running service '$ServiceName'..."
+        if ($needsStop) {
+            Write-Info "Stopping service '$ServiceName' (state=$($svcInfo.State))..."
             Stop-OpenNoFrpService -Name $ServiceName -TimeoutSeconds 20
         }
 
@@ -846,12 +891,14 @@ try {
             Write-Info "Preserving existing configuration file: $configFile"
         }
 
-        if (-not $serviceExists) {
+        if ($serviceExists) {
+            Write-Info "Updating Windows service '$ServiceName' path and parameters..."
+        } else {
             Write-Info "Registering Windows service '$ServiceName'..."
-            $regRes = Invoke-NativeCommand -FilePath $binaryDest -Arguments @('service', 'install', '-name', $ServiceName, '-c', $configFile, '-state-dir', $DataDir)
-            if ($regRes.ExitCode -ne 0) {
-                throw "Service registration failed (exit $($regRes.ExitCode)): $($regRes.Output)"
-            }
+        }
+        $regRes = Invoke-NativeCommand -FilePath $binaryDest -Arguments @('service', 'install', '-name', $ServiceName, '-c', $configFile, '-state-dir', $DataDir)
+        if ($regRes.ExitCode -ne 0) {
+            throw "Service registration/update failed (exit $($regRes.ExitCode)): $($regRes.Output)"
         }
 
         if ($wasRunning) {
@@ -867,7 +914,12 @@ try {
         Write-Info 'Upgrade complete.'
         Write-Info "Previous binary backup kept at: $binaryBak"
     } else {
-        # Fresh installation
+        # Fresh installation (or reinstall into a new InstallDir/DataDir)
+        if ($needsStop) {
+            Write-Info "Stopping existing service '$ServiceName' (state=$($svcInfo.State)) before updating service configuration..."
+            Stop-OpenNoFrpService -Name $ServiceName -TimeoutSeconds 20
+        }
+
         Copy-Item -LiteralPath $stageBin -Destination $binaryNew -Force
         Move-Item -LiteralPath $binaryNew -Destination $binaryDest -Force
         Write-Info "Installed binary to $binaryDest"
@@ -883,14 +935,14 @@ try {
             Protect-OpenNoFrpDataDir -Path $DataDir
         }
 
-        if (-not $serviceExists) {
-            Write-Info "Registering Windows service '$ServiceName'..."
-            $regRes = Invoke-NativeCommand -FilePath $binaryDest -Arguments @('service', 'install', '-name', $ServiceName, '-c', $configFile, '-state-dir', $DataDir)
-            if ($regRes.ExitCode -ne 0) {
-                throw "Service registration failed (exit $($regRes.ExitCode)): $($regRes.Output)"
-            }
+        if ($serviceExists) {
+            Write-Info "Updating Windows service '$ServiceName' path and parameters..."
         } else {
-            Write-Info "Windows service '$ServiceName' is already registered; keeping existing service entry."
+            Write-Info "Registering Windows service '$ServiceName'..."
+        }
+        $regRes = Invoke-NativeCommand -FilePath $binaryDest -Arguments @('service', 'install', '-name', $ServiceName, '-c', $configFile, '-state-dir', $DataDir)
+        if ($regRes.ExitCode -ne 0) {
+            throw "Service registration/update failed (exit $($regRes.ExitCode)): $($regRes.Output)"
         }
 
         Write-Host ''

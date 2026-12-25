@@ -1182,9 +1182,18 @@ func escapeShellSingleQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
+var psSingleQuoteReplacer = strings.NewReplacer(
+	"'", "''",
+	"\u2018", "\u2018\u2018",
+	"\u2019", "\u2019\u2019",
+	"\u201a", "\u201a\u201a",
+	"\u201b", "\u201b\u201b",
+)
+
 func escapePowerShellSingleQuote(s string) string {
-	// PowerShell 单引号字符串按字面解释所有字符，仅将单引号本身替换为两个单引号 ''
-	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+	// PowerShell 词法器将 ASCII 单引号及 U+2018..U+201B 均视为单引号定界符，
+	// 需各自双写转义以防引号逃逸。
+	return "'" + psSingleQuoteReplacer.Replace(s) + "'"
 }
 
 func (p *Panel) handleInstallScript(w http.ResponseWriter, r *http.Request) {
@@ -1371,7 +1380,7 @@ func bootstrapPowerShellCommand(scriptURL string) string {
 		"try { Invoke-WebRequest -UseBasicParsing -Uri " + escapePowerShellSingleQuote(scriptURL) +
 		" -OutFile $tmp -TimeoutSec 30 -MaximumRedirection 0; " +
 		"$n=(Get-Item -LiteralPath $tmp).Length; if ($n -le 0 -or $n -gt 1048576) { throw 'Invalid installer size' }; " +
-		"& (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File $tmp; " +
+		"powershell.exe -NoProfile -ExecutionPolicy Bypass -File $tmp; " +
 		"if ($LASTEXITCODE -ne 0) { throw ('Installer failed with exit code ' + $LASTEXITCODE) } } " +
 		"finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } }"
 }
@@ -1609,12 +1618,80 @@ function Invoke-NativeCommand {
 
 function Assert-NotReparsePoint {
     param([Parameter(Mandatory = $true)][string]$Path)
-    if (Test-Path -LiteralPath $Path) {
-        $item = Get-Item -LiteralPath $Path -Force
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if ($null -ne $item) {
         if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
             throw "Refusing symbolic link or reparse point: $Path"
         }
     }
+}
+
+function Resolve-SafeDirectoryPath {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Label
+    )
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        throw "$Label path must not be empty."
+    }
+    if ($Path -match '^\\\\[.?]\\') {
+        throw "Refusing device path for ${Label}: $Path"
+    }
+    $resolvedPsPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    $fullRaw = [System.IO.Path]::GetFullPath($resolvedPsPath)
+    $full = $fullRaw.TrimEnd('\', '/')
+    $root = [System.IO.Path]::GetPathRoot($fullRaw).TrimEnd('\', '/')
+    if ([string]::IsNullOrWhiteSpace($full) -or $full -ieq $root) {
+        throw "Refusing root directory for ${Label}: $full"
+    }
+
+    $winDirSpecial = ''
+    try {
+        $winDirSpecial = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::Windows)
+    } catch {
+        $winDirSpecial = ''
+    }
+    foreach ($sysRoot in @($env:SystemRoot, $env:windir, $winDirSpecial)) {
+        if ([string]::IsNullOrWhiteSpace($sysRoot)) {
+            continue
+        }
+        $normSysRoot = [System.IO.Path]::GetFullPath($sysRoot).TrimEnd('\', '/')
+        if ($full -ieq $normSysRoot -or $full.StartsWith($normSysRoot + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Refusing Windows system directory for ${Label}: $full"
+        }
+    }
+
+    $forbidden = @(
+        $env:SystemRoot,
+        $env:windir,
+        $winDirSpecial,
+        $env:ProgramFiles,
+        $env:ProgramW6432,
+        ${env:ProgramFiles(x86)},
+        $env:ProgramData,
+        $env:ALLUSERSPROFILE,
+        $env:USERPROFILE,
+        $env:PUBLIC,
+        $env:TEMP,
+        $env:TMP,
+        [System.IO.Path]::GetTempPath()
+    )
+    foreach ($dir in $forbidden) {
+        if ([string]::IsNullOrWhiteSpace($dir)) {
+            continue
+        }
+        $normForbidden = [System.IO.Path]::GetFullPath($dir).TrimEnd('\', '/')
+        if ($full -ieq $normForbidden) {
+            throw "Refusing system directory for ${Label}: $full"
+        }
+    }
+
+    Assert-NotReparsePoint -Path $full
+    $parent = Split-Path -Path $full -Parent
+    if (-not [string]::IsNullOrWhiteSpace($parent) -and ($parent.TrimEnd('\', '/') -ine $root)) {
+        Assert-NotReparsePoint -Path $parent
+    }
+    return $full
 }
 
 function Get-WindowsGoArch {
@@ -1704,19 +1781,25 @@ function Stop-OpenNoFrpService {
         return
     }
     $oldPid = $info.ProcessId
-    if ($info.State -ne 'Stopped') {
-        Stop-Service -Name $Name -Force -ErrorAction SilentlyContinue
-    }
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $nextStopAttempt = [DateTime]::MinValue
     while ((Get-Date) -lt $deadline) {
         $cur = Get-OpenNoFrpServiceInfo -Name $Name
-        if ($null -eq $cur -or $cur.State -eq 'Stopped') {
+        if ($null -eq $cur -or $cur.State -ieq 'Stopped') {
             break
+        }
+        if ($cur.ProcessId -gt 0) {
+            $oldPid = $cur.ProcessId
+        }
+        $isStopPending = ($cur.State -ieq 'StopPending' -or $cur.State -ieq 'Stop Pending')
+        if (-not $isStopPending -and (Get-Date) -ge $nextStopAttempt) {
+            Stop-Service -Name $Name -Force -ErrorAction SilentlyContinue
+            $nextStopAttempt = (Get-Date).AddSeconds(2)
         }
         Start-Sleep -Milliseconds 250
     }
     $final = Get-OpenNoFrpServiceInfo -Name $Name
-    if ($null -ne $final -and $final.State -ne 'Stopped') {
+    if ($null -ne $final -and $final.State -ine 'Stopped') {
         throw "Timed out waiting for service '$Name' to stop (state=$($final.State))."
     }
     if ($oldPid -gt 0) {
@@ -1795,12 +1878,39 @@ if (-not (Test-IsAdministrator)) {
 
 %s
 
-$programFilesRoot = if ($env:ProgramFiles) { $env:ProgramFiles } else { 'C:\Program Files' }
-$programDataRoot = if ($env:ProgramData) { $env:ProgramData } else { 'C:\ProgramData' }
-$InstallParent = Join-Path $programFilesRoot 'OpenNoFrp'
-$InstallDir = Join-Path $InstallParent 'client'
-$DataParent = Join-Path $programDataRoot 'OpenNoFrp'
-$DataDir = Join-Path $DataParent 'client'
+$programFilesRoot = if (-not [string]::IsNullOrWhiteSpace($env:ProgramW6432)) {
+    $env:ProgramW6432
+} elseif (-not [string]::IsNullOrWhiteSpace($env:ProgramFiles)) {
+    $env:ProgramFiles
+} else {
+    'C:\Program Files'
+}
+$programDataRoot = if (-not [string]::IsNullOrWhiteSpace($env:ProgramData)) {
+    $env:ProgramData
+} elseif (-not [string]::IsNullOrWhiteSpace($env:ALLUSERSPROFILE)) {
+    $env:ALLUSERSPROFILE
+} else {
+    'C:\ProgramData'
+}
+$rawInstallDir = if (-not [string]::IsNullOrWhiteSpace($env:OPENNOFRP_INSTALL_DIR)) {
+    $env:OPENNOFRP_INSTALL_DIR
+} else {
+    Join-Path $programFilesRoot 'OpenNoFrp\client'
+}
+$rawDataDir = if (-not [string]::IsNullOrWhiteSpace($env:OPENNOFRP_DATA_DIR)) {
+    $env:OPENNOFRP_DATA_DIR
+} else {
+    Join-Path $programDataRoot 'OpenNoFrp\client'
+}
+
+try {
+    $InstallDir = Resolve-SafeDirectoryPath -Path $rawInstallDir -Label 'InstallDir'
+    $DataDir = Resolve-SafeDirectoryPath -Path $rawDataDir -Label 'DataDir'
+} catch {
+    Write-ErrMsg $_.Exception.Message
+    exit 1
+}
+
 $BinaryDest = Join-Path $InstallDir 'opennofrp-client.exe'
 $BinaryBak = "$BinaryDest.bak"
 $BinaryNew = "$BinaryDest.new"
@@ -1809,8 +1919,9 @@ $CredFile = Join-Path $DataDir 'client_credentials.toml'
 
 $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ('opennofrp-onboard-' + [Guid]::NewGuid().ToString('N'))
 $StageBin = Join-Path $TmpDir 'opennofrp-client.exe'
-$ConfigBak = Join-Path $TmpDir 'client.toml.bak'
-$CredBak = Join-Path $TmpDir 'client_credentials.toml.bak'
+$backupSuffix = '.onboard-bak-' + [Guid]::NewGuid().ToString('N')
+$ConfigBak = Join-Path $DataDir ('client.toml' + $backupSuffix)
+$CredBak = Join-Path $DataDir ('client_credentials.toml' + $backupSuffix)
 
 $swapStarted = $false
 $rollbackDone = $false
@@ -1830,9 +1941,11 @@ function Invoke-OnboardRollback {
     }
     if (Test-Path -LiteralPath $ConfigBak -PathType Leaf) {
         try { Copy-Item -LiteralPath $ConfigBak -Destination $ConfigFile -Force } catch {}
+        Remove-Item -LiteralPath $ConfigBak -Force -ErrorAction SilentlyContinue
     }
     if (Test-Path -LiteralPath $CredBak -PathType Leaf) {
         try { Copy-Item -LiteralPath $CredBak -Destination $CredFile -Force } catch {}
+        Remove-Item -LiteralPath $CredBak -Force -ErrorAction SilentlyContinue
     }
     if ($script:wasRunning) {
         try { Start-Service -Name $ServiceName -ErrorAction SilentlyContinue } catch {}
@@ -1854,7 +1967,7 @@ try {
         throw "Downloaded binary failed 'version' check (exit=$($verRes.ExitCode), output='$verText')."
     }
 
-    foreach ($p in @($InstallParent, $InstallDir, $DataParent, $DataDir, $BinaryDest, $ConfigFile, $CredFile)) {
+    foreach ($p in @($InstallDir, $DataDir, $BinaryDest, $ConfigFile, $CredFile, $ConfigBak, $CredBak)) {
         Assert-NotReparsePoint -Path $p
     }
     if (-not (Test-Path -LiteralPath $InstallDir -PathType Container)) {
@@ -1869,21 +1982,33 @@ try {
 
     $svcInfo = Get-OpenNoFrpServiceInfo -Name $ServiceName
     $serviceExists = ($null -ne $svcInfo)
-    $wasRunning = $serviceExists -and ($svcInfo.State -eq 'Running' -or $svcInfo.State -eq 'StartPending')
+    $wasRunning = $serviceExists -and (
+        $svcInfo.State -ieq 'Running' -or
+        $svcInfo.State -ieq 'StartPending' -or
+        $svcInfo.State -ieq 'Start Pending' -or
+        $svcInfo.State -ieq 'ContinuePending' -or
+        $svcInfo.State -ieq 'Continue Pending'
+    )
+    $needsStop = $serviceExists -and ($svcInfo.State -ine 'Stopped')
     $hadOldBinary = Test-Path -LiteralPath $BinaryDest -PathType Leaf
+    $hadOldConfig = Test-Path -LiteralPath $ConfigFile -PathType Leaf
+    $hadOldCred = Test-Path -LiteralPath $CredFile -PathType Leaf
 
-    if ($wasRunning) {
-        Write-Info "Stopping running service '$ServiceName' before upgrade..."
+    if ($needsStop) {
+        Write-Info "Stopping service '$ServiceName' (state=$($svcInfo.State)) before upgrade..."
         Stop-OpenNoFrpService -Name $ServiceName -TimeoutSeconds 20
     }
 
-    if ($hadOldBinary) {
-        Remove-Item -LiteralPath $BinaryBak -Force -ErrorAction SilentlyContinue
-        Copy-Item -LiteralPath $BinaryDest -Destination $BinaryBak -Force
-        if (Test-Path -LiteralPath $ConfigFile -PathType Leaf) {
+    if ($hadOldBinary -or $hadOldConfig -or $hadOldCred) {
+        if ($hadOldBinary) {
+            Remove-Item -LiteralPath $BinaryBak -Force -ErrorAction SilentlyContinue
+            Copy-Item -LiteralPath $BinaryDest -Destination $BinaryBak -Force
+        }
+        # Keep credential/config backups inside ACL-hardened DataDir, never in TEMP.
+        if ($hadOldConfig) {
             Copy-Item -LiteralPath $ConfigFile -Destination $ConfigBak -Force
         }
-        if (Test-Path -LiteralPath $CredFile -PathType Leaf) {
+        if ($hadOldCred) {
             Copy-Item -LiteralPath $CredFile -Destination $CredBak -Force
         }
         $swapStarted = $true
@@ -1923,12 +2048,14 @@ try {
         Write-Info "Existing $ConfigFile kept (config preserved)"
     }
 
-    if (-not $serviceExists) {
+    if ($serviceExists) {
+        Write-Info "Updating Windows service '$ServiceName' path and parameters..."
+    } else {
         Write-Info "Installing Windows service '$ServiceName'..."
-        $regRes = Invoke-NativeCommand -FilePath $BinaryDest -Arguments @('service', 'install', '-name', $ServiceName, '-c', $ConfigFile, '-state-dir', $DataDir)
-        if ($regRes.ExitCode -ne 0) {
-            throw "Failed to install Windows service '$ServiceName' (exit $($regRes.ExitCode)): $($regRes.Output)"
-        }
+    }
+    $regRes = Invoke-NativeCommand -FilePath $BinaryDest -Arguments @('service', 'install', '-name', $ServiceName, '-c', $ConfigFile, '-state-dir', $DataDir)
+    if ($regRes.ExitCode -ne 0) {
+        throw "Failed to install or update Windows service '$ServiceName' (exit $($regRes.ExitCode)): $($regRes.Output)"
     }
 
     Write-Info "Starting service '$ServiceName' and running ${HealthCheckSeconds}s health check..."
@@ -1938,7 +2065,10 @@ try {
     }
 
     $swapStarted = $false
+    Remove-Item -LiteralPath $ConfigBak -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $CredBak -Force -ErrorAction SilentlyContinue
     Write-Info "Client installed and started (Windows service: $ServiceName)."
+    Write-Info "Install dir: $InstallDir"
     Write-Info "Config path: $ConfigFile"
     Write-Info "Check status: Get-Service -Name $ServiceName"
 } catch {
@@ -1949,6 +2079,8 @@ try {
     exit 1
 } finally {
     Remove-Item -LiteralPath $BinaryNew -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $ConfigBak -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $CredBak -Force -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $TmpDir) {
         Remove-Item -LiteralPath $TmpDir -Recurse -Force -ErrorAction SilentlyContinue
     }

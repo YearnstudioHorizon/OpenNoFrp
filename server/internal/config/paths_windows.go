@@ -8,18 +8,33 @@ import (
 	"strings"
 )
 
-func programDataDir() string {
-	if v := strings.TrimSpace(os.Getenv("ProgramData")); v != "" {
-		return v
+func systemDriveRoot() string {
+	drive := strings.TrimSpace(os.Getenv("SystemDrive"))
+	if drive == "" {
+		return `C:\`
 	}
-	return `C:\ProgramData`
+	if !strings.HasSuffix(drive, `\`) && !strings.HasSuffix(drive, `/`) {
+		drive += `\`
+	}
+	return drive
+}
+
+func programDataDir() string {
+	for _, key := range []string{"ProgramData", "ALLUSERSPROFILE"} {
+		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+			return v
+		}
+	}
+	return filepath.Join(systemDriveRoot(), "ProgramData")
 }
 
 func programFilesDir() string {
-	if v := strings.TrimSpace(os.Getenv("ProgramFiles")); v != "" {
-		return v
+	for _, key := range []string{"ProgramW6432", "ProgramFiles"} {
+		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+			return v
+		}
 	}
-	return `C:\Program Files`
+	return filepath.Join(systemDriveRoot(), "Program Files")
 }
 
 // DefaultConfigPath 返回 Windows 下服务端配置文件的默认路径。

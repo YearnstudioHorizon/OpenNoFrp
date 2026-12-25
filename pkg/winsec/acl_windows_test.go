@@ -32,6 +32,50 @@ func TestWindowsProtectedDACL(t *testing.T) {
 	assertProtectedDACL(t, privFile, false)
 }
 
+func TestWindowsEnsurePrivateDirNewAndExistingACL(t *testing.T) {
+	base := t.TempDir()
+
+	// Pre-existing directory keeps its original security descriptor (no forced PROTECTED_DACL overwrite).
+	existingDir := filepath.Join(base, "shared-existing")
+	if err := os.MkdirAll(existingDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	beforeSD, err := windows.GetNamedSecurityInfo(existingDir, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatalf("GetNamedSecurityInfo(before) failed: %v", err)
+	}
+	beforeCtrl, _, err := beforeSD.Control()
+	if err != nil {
+		t.Fatalf("beforeSD.Control failed: %v", err)
+	}
+	beforeSDDL := beforeSD.String()
+
+	if err := EnsurePrivateDir(existingDir); err != nil {
+		t.Fatalf("EnsurePrivateDir(existingDir) failed: %v", err)
+	}
+	afterSD, err := windows.GetNamedSecurityInfo(existingDir, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatalf("GetNamedSecurityInfo(after) failed: %v", err)
+	}
+	afterCtrl, _, err := afterSD.Control()
+	if err != nil {
+		t.Fatalf("afterSD.Control failed: %v", err)
+	}
+	if (beforeCtrl & windows.SE_DACL_PROTECTED) != (afterCtrl & windows.SE_DACL_PROTECTED) {
+		t.Fatalf("EnsurePrivateDir changed SE_DACL_PROTECTED on existing dir: before=%#x after=%#x", beforeCtrl, afterCtrl)
+	}
+	if afterSD.String() != beforeSDDL {
+		t.Fatalf("EnsurePrivateDir modified existing dir SDDL:\nbefore: %s\nafter:  %s", beforeSDDL, afterSD.String())
+	}
+
+	// Newly created directory gets protected DACL with OICI.
+	newDir := filepath.Join(base, "fresh-parent", "private-leaf")
+	if err := EnsurePrivateDir(newDir); err != nil {
+		t.Fatalf("EnsurePrivateDir(newDir) failed: %v", err)
+	}
+	assertProtectedDACL(t, newDir, true)
+}
+
 func assertProtectedDACL(t *testing.T, path string, isDir bool) {
 	t.Helper()
 	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)

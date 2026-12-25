@@ -241,6 +241,66 @@ func TestInstallExecutableRollsBackIfMoveIntoPlaceFails(t *testing.T) {
 	}
 }
 
+func TestRenameWithRetryRecoversFromTransientSharingViolation(t *testing.T) {
+	dir := t.TempDir()
+	execPath := filepath.Join(dir, "opennofrp-client.exe")
+	tmpPath := filepath.Join(dir, "opennofrp-update-new.exe")
+	if err := os.WriteFile(execPath, []byte("MZ-v1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tmpPath, []byte("MZ-v2"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	oldDelay := windowsRenameRetryDelay
+	oldFn := windowsRenameFn
+	windowsRenameRetryDelay = 5 * time.Millisecond
+	t.Cleanup(func() {
+		windowsRenameRetryDelay = oldDelay
+		windowsRenameFn = oldFn
+	})
+
+	transientFailures := 0
+	windowsRenameFn = func(oldpath, newpath string) error {
+		if oldpath == tmpPath && transientFailures < 2 {
+			transientFailures++
+			return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: windows.ERROR_SHARING_VIOLATION}
+		}
+		return os.Rename(oldpath, newpath)
+	}
+
+	if err := installExecutable(tmpPath, execPath); err != nil {
+		t.Fatalf("installExecutable failed despite transient lock recovery: %v", err)
+	}
+	if transientFailures != 2 {
+		t.Fatalf("expected 2 transient rename failures before success, got %d", transientFailures)
+	}
+	got, err := os.ReadFile(execPath)
+	if err != nil || string(got) != "MZ-v2" {
+		t.Fatalf("execPath = %q err=%v, want MZ-v2", got, err)
+	}
+
+	// Also verify RestorePrevious recovers from transient ACCESS_DENIED (Defender scan).
+	restoreFailures := 0
+	windowsRenameFn = func(oldpath, newpath string) error {
+		if oldpath == execPath+".bak" && restoreFailures < 2 {
+			restoreFailures++
+			return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: windows.ERROR_ACCESS_DENIED}
+		}
+		return os.Rename(oldpath, newpath)
+	}
+	if err := RestorePrevious(execPath); err != nil {
+		t.Fatalf("RestorePrevious failed despite transient lock recovery: %v", err)
+	}
+	if restoreFailures != 2 {
+		t.Fatalf("expected 2 transient restore failures before success, got %d", restoreFailures)
+	}
+	got, err = os.ReadFile(execPath)
+	if err != nil || string(got) != "MZ-v1" {
+		t.Fatalf("restored execPath = %q err=%v, want MZ-v1", got, err)
+	}
+}
+
 func copyFileForTest(t *testing.T, src, dst string) {
 	t.Helper()
 	in, err := os.Open(src)

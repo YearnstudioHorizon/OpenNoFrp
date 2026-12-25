@@ -4,6 +4,8 @@ package windowssource
 
 import (
 	"errors"
+	"net"
+	"net/netip"
 
 	"golang.org/x/sys/windows"
 )
@@ -42,4 +44,54 @@ var (
 // (administrator) privileges.
 func IsElevated() bool {
 	return windows.GetCurrentProcessToken().IsElevated()
+}
+
+// IsLocalTargetIPv4 reports whether addr is a local IPv4 backend target
+// eligible for Windows source-IP preservation (loopback, the Wintun adapter IP,
+// or an IPv4 address assigned to a local network interface on this host).
+// Both rulesync and windowssource share this predicate so pre-checks and
+// dialer eligibility checks stay strictly consistent.
+func IsLocalTargetIPv4(addr netip.Addr, adapterIP netip.Addr) bool {
+	addr = addr.Unmap()
+	if !addr.Is4() {
+		return false
+	}
+	if addr.IsLoopback() {
+		return true
+	}
+	adapterIP = adapterIP.Unmap()
+	if adapterIP.Is4() {
+		if addr == adapterIP {
+			return true
+		}
+	} else if defIP, err := netip.ParseAddr(DefaultAdapterIP); err == nil && addr == defIP {
+		return true
+	}
+	return isHostInterfaceIPv4(addr)
+}
+
+func isHostInterfaceIPv4(addr netip.Addr) bool {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return false
+	}
+	for _, a := range addrs {
+		var ip net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		}
+		if ip == nil {
+			continue
+		}
+		if local, ok := netip.AddrFromSlice(ip); ok {
+			local = local.Unmap()
+			if local.Is4() && local == addr {
+				return true
+			}
+		}
+	}
+	return false
 }

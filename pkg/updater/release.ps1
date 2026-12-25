@@ -105,11 +105,16 @@ function Invoke-OpenNoFrpHttpsDownload {
             } catch [System.Net.WebException] {
                 if ($_.Exception.Response) {
                     $errResp = [System.Net.HttpWebResponse]$_.Exception.Response
-                    $code = [int]$errResp.StatusCode
-                    $errResp.Dispose()
-                    throw "HTTP $code downloading $($currentUri.AbsoluteUri)"
+                    $errCode = [int]$errResp.StatusCode
+                    if ($errCode -in @(301, 302, 303, 307, 308)) {
+                        $response = $errResp
+                    } else {
+                        $errResp.Dispose()
+                        throw "HTTP $errCode downloading $($currentUri.AbsoluteUri)"
+                    }
+                } else {
+                    throw
                 }
-                throw
             }
 
             $statusCode = [int]$response.StatusCode

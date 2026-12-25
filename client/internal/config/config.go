@@ -86,9 +86,6 @@ func LoadCredentials(path string) (*Credentials, error) {
 // SaveCredentials 以仅所有者可访问的权限将永久凭据原子地写入 path
 // （client_secret 等同于密码）。
 func SaveCredentials(path string, c Credentials) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return fmt.Errorf("config: mkdir for credentials: %w", err)
-	}
 	data := fmt.Sprintf("client_id = %q\nclient_secret = %q\nfingerprint = %q\n", c.ClientID, c.ClientSecret, c.Fingerprint)
 	return writePrivateFile(path, []byte(data))
 }
@@ -116,11 +113,15 @@ func SaveServerPin(path string, pin ServerPin) error {
 
 func writePrivateFile(path string, data []byte) error {
 	dir := filepath.Dir(path)
+	_, statErr := os.Stat(dir)
+	dirCreated := os.IsNotExist(statErr)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	if err := winsec.RestrictDir(dir); err != nil {
-		return fmt.Errorf("config: restrict dir %s: %w", dir, err)
+	if dirCreated {
+		if err := winsec.RestrictDir(dir); err != nil {
+			return fmt.Errorf("config: restrict dir %s: %w", dir, err)
+		}
 	}
 	tmp, err := os.CreateTemp(dir, ".opennofrp-*")
 	if err != nil {

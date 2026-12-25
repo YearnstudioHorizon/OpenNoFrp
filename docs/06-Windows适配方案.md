@@ -24,13 +24,13 @@ OpenNoFrp 的 Windows 产物全部采用 `CGO_ENABLED=0` 纯 Go 静态单二进�
 
 | 类别 | 默认路径 | 存放内容 | 自定义方式 |
 |---|---|---|---|
-| 客户端安装目录 | `%ProgramFiles%\OpenNoFrp\client`<br>（回退 `C:\Program Files\OpenNoFrp\client`） | `opennofrp-client.exe`、更新回滚备份 `opennofrp-client.exe.bak` | 安装脚本 `-InstallDir` |
-| 客户端数据/状态目录 | `%ProgramData%\OpenNoFrp\client`<br>（回退 `C:\ProgramData\OpenNoFrp\client`） | `client.toml`、`client_credentials.toml`、`server-pin.toml`、`drivers\wintun-0.14.1-<arch>-<hash8>\wintun.dll` | 安装脚本 `-DataDir`；服务/运行参数 `-c`、`-state-dir` |
-| 客户端默认日志 | `%ProgramData%\OpenNoFrp\client\logs\client.log` | 轮转日志 `client.log` 及 `.1` ~ `.3` | `client.toml` 中 `[log] file` |
-| 服务端默认路径（参考） | 配置与数据 `%ProgramData%\OpenNoFrp\server`<br>客户端产物缓存 `%ProgramFiles%\OpenNoFrp\server\client-bins` | `server.toml`、SQLite 数据库、TLS 证书与私钥、初始密码、`logs\server.log` | 运行参数 `-c` 与 `server.toml` 配置项 |
+| 客户端安装目录 | `%ProgramW6432%\OpenNoFrp\client` 或 `%ProgramFiles%\OpenNoFrp\client`<br>（回退 `C:\Program Files\OpenNoFrp\client`） | `opennofrp-client.exe`、更新回滚备份 `opennofrp-client.exe.bak` | 安装脚本 `-InstallDir`；面板接入 `$env:OPENNOFRP_INSTALL_DIR` |
+| 客户端数据/状态目录 | `%ProgramData%\OpenNoFrp\client`<br>（回退 `C:\ProgramData\OpenNoFrp\client`） | `client.toml`、`client_credentials.toml`、`server-pin.toml`、`drivers\wintun-0.14.1-<arch>-<hash8>\wintun.dll` | 安装脚本 `-DataDir`；面板接入 `$env:OPENNOFRP_DATA_DIR`；运行参数 `-c`、`-state-dir` |
+| 客户端默认日志 | `<stateDir>\logs\client.log`<br>（默认 `%ProgramData%\OpenNoFrp\client\logs\client.log`） | 轮转日志 `client.log` 及 `.1` ~ `.3`，以及更新重启辅助日志 `update-restart.log` | 随 `-state-dir` / `-DataDir` 自动派生；亦可在 `client.toml` 中 `[log] file` 覆盖 |
+| 服务端默认路径（参考） | 配置与数据 `%ProgramData%\OpenNoFrp\server`<br>客户端产物缓存 `%ProgramW6432%\OpenNoFrp\server\client-bins` 或 `%ProgramFiles%\OpenNoFrp\server\client-bins` | `server.toml`、SQLite 数据库、TLS 证书与私钥、初始密码、`logs\server.log` | 运行参数 `-c` 与 `server.toml` 配置项 |
 
 > [!TIP]
-> **安装到非 C 盘**：使用 `install/windows-client-install.ps1` 时传入 `-InstallDir` 与 `-DataDir`（例如 `D:\OpenNoFrp\client` 与 `D:\OpenNoFrp\data\client`）。注意：当 `client.toml` 中 `[log] file` 留空时，Windows 服务模式仍会默认写入 `%ProgramData%\OpenNoFrp\client\logs\client.log`；若希望日志一并落盘到非 C 盘，请在 `client.toml` 中显式设置 `[log] file` 路径。
+> **安装到非 C 盘**：使用 `install/windows-client-install.ps1` 时传入 `-InstallDir` 与 `-DataDir`（例如 `D:\OpenNoFrp\client` 与 `D:\OpenNoFrp\data\client`）；使用管理面板 `/install_client.ps1` 一键接入时，也可预先设置 `$env:OPENNOFRP_INSTALL_DIR` 与 `$env:OPENNOFRP_DATA_DIR` 覆盖默认目录。当 `client.toml` 中 `[log] file` 留空时，Windows 服务模式默认日志会自动派生为 `<stateDir>\logs\client.log`（更新重启日志位于 `<stateDir>\logs\update-restart.log`），自动尊重自定义非 C 盘 `-state-dir` / `-DataDir`，无需额外修改 `[log] file`。
 
 ### 2. NTFS ACL 隔离（`pkg/winsec` + `icacls`）
 
@@ -46,7 +46,7 @@ Windows 不使用 POSIX `0600` 权限位，OpenNoFrp 通过双重机制隔离敏
 ### 3. 按大小轮转的文件日志（`pkg/logutil`）
 
 - 单个日志文件上限 **`10 MiB`**，最多保留 **`3` 个历史归档**（`client.log.1`、`client.log.2`、`client.log.3`），总占用约 `40 MiB` 上限，每次新创建日志文件都会自动施加 `winsec.RestrictFile`。
-- **服务模式**：若 `client.toml` 中 `[log] file` 为空，自动输出到 `%ProgramData%\OpenNoFrp\client\logs\client.log`（不写 stdout）。
+- **服务模式**：若 `client.toml` 中 `[log] file` 为空，自动输出到 `<stateDir>\logs\client.log`（默认 `%ProgramData%\OpenNoFrp\client\logs\client.log`，自动尊重自定义 `-state-dir` / `-DataDir`，不写 stdout）。
 - **控制台前台模式**：`[log] file` 为空时输出到 stdout；配置 `file` 后同时输出到 stdout 与轮转日志文件。
 
 ---
@@ -57,13 +57,13 @@ Windows 不使用 POSIX `0600` 权限位，OpenNoFrp 通过双重机制隔离敏
 
 当服务端已配置 HTTPS `public_base_url` 且管理员通过 HTTPS 访问面板时，在 **「接入新机器」** 生成一次性注册令牌后，页面会直接提供 Windows 管理员 PowerShell 一键安装命令（指向 `/install_client.ps1?token=...`，纯 HTTP 访问会返回 `403`）。
 
-在目标 Windows 机器上以**管理员身份**打开 PowerShell，粘贴并执行面板生成的命令即可。该流程会：
+在目标 Windows 机器上以**管理员身份**打开 PowerShell，粘贴并执行面板生成的命令即可（如需安装到非 C 盘，可在执行前设置 `$env:OPENNOFRP_INSTALL_DIR` 与 `$env:OPENNOFRP_DATA_DIR` 覆盖默认目录）。该流程会：
 
 1. 使用 TLS 1.2+ 将一次性安装脚本下载至临时文件（限制最大 `1 MiB`、禁止重定向），校验大小后执行并在退出时删除临时文件；
 2. 检测本机架构（`amd64` / `arm64` / `386`），通过 `gh attestation verify` 校验官方发布清单，按「服务端 `/dl/` → GitHub Release → 国内加速镜像 `mirror.yearnstudio.cn`」顺序下载并验证 SHA-256 与文件长度；
-3. 校验新二进制 `version` 输出，创建默认目录并收紧 `%ProgramData%\OpenNoFrp\client` 的 NTFS ACL；
-4. 写入携带一次性令牌和固定服务端证书指纹的 `client.toml`（清除过期 `client_credentials.toml`）；
-5. 注册并启动 Windows 服务 `OpenNoFrpClient`，持续执行 **8 秒 PID 稳定性健康检查**；若升级覆盖已有安装时启动失败，自动回滚旧二进制、配置与凭据。
+3. 校验新二进制 `version` 输出，校验并创建安装目录与数据目录（支持 `$env:OPENNOFRP_INSTALL_DIR` / `$env:OPENNOFRP_DATA_DIR` 自定义）并收紧数据目录的 NTFS ACL；
+4. 写入携带一次性令牌和固定服务端证书指纹的 `client.toml`（清除过期 `client_credentials.toml`，且升级回滚用的旧配置与凭据备份仅留存在已加固 ACL 的数据目录内，不落盘到临时目录）；
+5. 幂等安装或更新 Windows 服务 `OpenNoFrpClient`（指向当前安装路径与数据目录）并启动，持续执行 **8 秒 PID 稳定性健康检查**；若升级覆盖已有安装时启动失败，自动回滚旧二进制、配置与凭据。
 
 > [!IMPORTANT]
 > 面板一键接入与 `update` 自更新均依赖支持 `gh attestation verify` 的 [GitHub CLI (`gh`)](https://cli.github.com/)。建议安装到所有用户可见的系统路径（默认 `C:\Program Files\GitHub CLI\gh.exe`）。
@@ -107,7 +107,7 @@ Windows 不使用 POSIX `0600` 权限位，OpenNoFrp 通过双重机制隔离敏
 ```powershell
 $exe = "$env:ProgramFiles\OpenNoFrp\client\opennofrp-client.exe"
 
-# 注册服务（默认服务名 OpenNoFrpClient，自动启动，自动配置 2s/5s/10s 失败重启策略）
+# 注册或幂等更新服务（默认服务名 OpenNoFrpClient，自动启动，自动配置 2s/5s/10s 失败重启策略）
 & $exe service install -c "$env:ProgramData\OpenNoFrp\client\client.toml" -state-dir "$env:ProgramData\OpenNoFrp\client"
 
 # 启动 / 停止 / 查看状态 / 卸载服务
@@ -117,7 +117,7 @@ $exe = "$env:ProgramFiles\OpenNoFrp\client\opennofrp-client.exe"
 & $exe service uninstall
 ```
 
-支持通过 `-name <服务名>` 指定非默认服务名；也可直接使用系统自带命令管理：
+`service install` 支持**幂等更新**：若服务已存在，会原地更新可执行文件路径、`-c` / `-state-dir` 参数、启动类型与 `2s/5s/10s` 失败恢复策略（同时保留服务原有的登录账号凭据）；`service status` 仅申请只读状态查询权限，非管理员终端亦可查看。支持通过 `-name <服务名>` 指定非默认服务名；也可直接使用系统自带命令管理：
 
 ```powershell
 Start-Service -Name OpenNoFrpClient
@@ -131,12 +131,12 @@ Get-Service -Name OpenNoFrpClient
 
 ### 4. 白名单卸载脚本（`install/windows-client-uninstall.ps1`）
 
-卸载脚本严格执行白名单机制，需要**管理员 PowerShell**：
+卸载脚本采用**逐项白名单安全清理**（严禁递归删除目录，并逐级校验重解析点/Junction 防穿透），需要**管理员 PowerShell**：
 
 1. 停止并删除指定服务（默认 `OpenNoFrpClient`，优先调用 `opennofrp-client.exe service uninstall`，必要时回退 `sc.exe delete`）；
 2. **仅删除**命名防火墙规则 `OpenNoFrp-Inbound`（若存在），绝不重置或修改任何其他系统防火墙规则；
-3. 校验 `-InstallDir` 非根目录/系统目录/重解析点且包含 `opennofrp-client.exe` 标记后删除安装目录（并清理空的 `OpenNoFrp` 父目录）；
-4. 默认**保留** `-DataDir`（配置、凭据与日志），仅在显式传入 `-PurgeConfig` 且通过 OpenNoFrp 数据目录安全校验时才删除。
+3. 校验 `-InstallDir` 非根目录/系统目录/重解析点且包含 `opennofrp-client.exe`（或 `.bak`）标记后，**逐项仅删除白名单内的受管文件**（`opennofrp-client.exe`、`opennofrp-client.exe.bak`、`opennofrp-client.exe.old.*`、`WINTUN-LICENSE.txt`、`wintun.dll`），仅在目录已完全为空时以非递归方式删除安装目录（以及空的 `OpenNoFrp` 父目录），避免误删用户自有文件或触发 NTFS Junction 穿透；
+4. 默认**保留** `-DataDir`（配置、凭据与日志）；仅在显式传入 `-PurgeConfig` 且通过数据目录标记与重解析点校验后，逐项清理白名单内的受管文件与子目录（`client.toml`、`client_credentials.toml`、`server-pin.toml`、`logs\client.log*`、`logs\update-restart.log*`、`drivers\wintun-*\wintun.dll`），并在各目录均为空时安全移除空目录。
 
 ```powershell
 # 卸载程序与服务，保留配置与凭据
@@ -158,22 +158,22 @@ Get-Service -Name OpenNoFrpClient
 Windows 没有 Linux 的 `IP_TRANSPARENT` / TPROXY 内核机制。`opennofrp-client` 在 `client/internal/windowssource` 中采用 **Wintun 虚拟网卡 + gVisor 用户态 TCP/IP 协议栈** 实现无需改造本地服务的透明 TCP 源 IP 保留：
 
 1. **懒加载与退出清理**：只有当首条开启 `preserve_source_ip` 且符合条件的 TCP 流量到达时，才加载 Wintun 驱动并创建网卡与防火墙规则；若没有任何规则开启源 IP 保留，客户端不创建虚拟网卡、不触碰防火墙。服务停止或进程退出时自动关闭网卡并删除防火墙规则。
-2. **共享驱动安全加载（`pkg/wintunutil`）**：内置官方签名 Wintun `0.14.1` 对应架构 DLL，解压到 `<stateDir>\drivers\wintun-0.14.1-<arch>-<hash8>\wintun.dll`，逐字节比对后使用 `LoadLibraryEx`（限定 `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32`）加载；若磁盘已存在内容不一致的文件则拒绝覆盖并报错。
+2. **共享驱动安全加载（`pkg/wintunutil`）**：内置官方签名 Wintun `0.14.1` 对应架构 DLL，解压到 `<stateDir>\drivers\wintun-0.14.1-<arch>-<hash8>\wintun.dll` 并收紧目录与文件 NTFS ACL，逐字节比对后使用 `LoadLibraryEx`（限定 `LOAD_LIBRARY_SEARCH_SYSTEM32`）加载；若磁盘已存在内容不一致的文件则拒绝覆盖并报错。
 3. **Wintun 网卡与路由隔离**：创建名为 `OpenNoFrp-Src-<8位随机十六进制>`（MTU `1500`）的独立 Wintun 网卡，并通过 IP Helper API 配置：
    - **独立网段 `10.204.0.2/30`**：与临时 VPN 的 `10.203.0.0/24` 完全隔离，互不冲突；
    - **`SkipAsSource = true`**：防止 Windows 将 `10.204.0.2` 选作宿主机普通对外连接的默认源地址；
    - **Strong Host Model（`WeakHostSend = 0`、`WeakHostReceive = 0`）**：强制从 `10.204.0.2` 发出的本地服务回包严格从该 Wintun 网卡返回，发往 `10.204.0.2` 的流量仅在该网卡接收；
    - **高跃点数 `Metric = 9999` + 在链路由 `0.0.0.0/0`**：关闭自动跃点并设置 `Metric = 9999`，确保绝不抢占宿主机正常出网路由，同时保证 Strong Host 模式下的回包准确回到 Wintun；
    - **单条命名防火墙规则 `OpenNoFrp-Inbound`**：通过 `netsh advfirewall` 创建 `dir=in action=allow profile=any protocol=TCP localip=10.204.0.2`，仅放行发往该虚拟网卡 IP 的入站 TCP，启动前清理异常退出残留并在退出时精确删除。
-4. **本地监听探测（`GetExtendedTcpTable`）**：每次伪装拨号前通过 `iphlpapi.dll` 的 `GetExtendedTcpTable`（`TCP_TABLE_OWNER_PID_LISTENER`，结果缓存 `2s`）检查目标端口是否确实监听在 `0.0.0.0:<port>` 或 `10.204.0.2:<port>`。若服务仅绑定 `127.0.0.1`，直接快速判定不满足条件并回退，避免无谓的握手超时。
+4. **本地监听探测（`GetExtendedTcpTable`）**：每次伪装拨号前通过 `iphlpapi.dll` 的 `GetExtendedTcpTable` 同时查询 IPv4（`AF_INET`）与 IPv6（`AF_INET6`）监听表（`TCP_TABLE_OWNER_PID_LISTENER`，结果缓存 `2s`），识别目标端口是否监听在 IPv4 `0.0.0.0:<port>`、Windows IPv6 双栈 `[::]:<port>`（或 `::ffff:0.0.0.0:<port>`）以及虚拟网卡地址 `10.204.0.2:<port>`（或 `[::ffff:10.204.0.2]:<port>`）。若服务仅绑定回环地址（`127.0.0.1` / `::1`），直接快速判定不满足条件并回退，避免无谓的握手超时。
 5. **用户态伪装建连（gVisor `netstack`）**：gVisor 协议栈开启 spoofing 与混杂模式（TTL=255），以公网访客真实 IPv4 地址为源地址（临时源端口）向 `10.204.0.2:<目标端口>` 发起标准 TCP 三次握手；本地服务 `accept()` 即可直接拿到访客真实公网 IP。
 
 ### 2. 能力边界与推荐方案
 
 | 场景 | 透明源 IP 保留行为 | 建议与说明 |
 |---|---|---|
-| 管理员 / `LocalSystem` 运行 + 公网单播 IPv4 访客 + IPv4 TCP 服务监听 `0.0.0.0`（或 `10.204.0.2`） | ✅ **透明保留真实源 IP** | 面板开启规则的「保留来源 IP」即可，规则 `local_ip` 可填 `127.0.0.1`、`0.0.0.0` 或 `10.204.0.2` |
-| 仅监听 `127.0.0.1` 的独占回环 TCP 服务 | ⚠️ **默认自动平滑回退普通转发**（`strict_source_ip = true` 时拒连） | Windows 不会把发往 `10.204.0.2` 的连接递交给仅绑定 `127.0.0.1` 的监听套接字。建议将服务改为监听 `0.0.0.0`，或对 TCP/HTTP/TLS 规则开启 **Proxy Protocol v1/v2**，或对 HTTP 规则读取 `X-Forwarded-For` / `X-Real-IP` |
+| 管理员 / `LocalSystem` 运行 + 公网单播 IPv4 访客 + TCP 服务监听 `0.0.0.0`、Windows IPv6 双栈 `[::]`（或 `10.204.0.2`） | ✅ **透明保留真实源 IP** | 面板开启规则的「保留来源 IP」即可，规则 `local_ip` 可填 `127.0.0.1`、本机网卡 IPv4 地址或 `10.204.0.2`（不可填 `0.0.0.0`） |
+| 仅监听 `127.0.0.1` / `::1` 的独占回环 TCP 服务 | ⚠️ **默认自动平滑回退普通转发**（`strict_source_ip = true` 时拒连） | Windows 不会把发往 `10.204.0.2` 的连接递交给仅绑定回环地址的监听套接字。建议将服务改为监听 `0.0.0.0`（或双栈 `[::]`），或对 TCP/HTTP/TLS 规则开启 **Proxy Protocol v1/v2**，或对 HTTP 规则读取 `X-Forwarded-For` / `X-Real-IP` |
 | UDP 流量 / IPv6 访客 / 非公网单播访客 | ⚠️ **默认自动平滑回退普通转发**（`strict_source_ip = true` 时拒连） | Windows 客户端暂不支持 UDP 透明源 IP 保留与 IPv6 伪装 |
 | 非管理员权限前台运行（或 Wintun 初始化失败） | ⚠️ **默认自动平滑回退普通转发**（`strict_source_ip = true` 时拒连） | 创建 Wintun 网卡与防火墙规则需要管理员权限；请以 `OpenNoFrpClient` 服务或管理员终端运行，或改用 Proxy Protocol / `X-Forwarded-For` |
 | Windows Docker Desktop 容器 | ⚠️ **不支持宿主机侧跨 netns 穿透** | Docker Desktop 将容器运行在 WSL2 Linux 虚拟机中，Windows 宿主机无法使用 Linux `setns(2)` 进入容器网络命名空间。**推荐直接在 WSL2 Linux 中运行现有 Linux 版 `opennofrp-client`** |
@@ -202,7 +202,7 @@ Windows 禁止删除或覆盖正在运行的 `.exe` 映像，但允许在同目�
 ### 2. `_restart-service` 与 SCM 6 秒健康检查自动回滚
 
 - **命令行本地更新（`opennofrp-client.exe update`）**：文件替换完成后，若检测到 `OpenNoFrpClient` 服务已注册、指向同一可执行文件且处于运行状态，更新器直接执行 SCM 重启与健康检查。
-- **面板远程一键更新**：客户端替换文件后，通过控制流回报 `restarting` 并等待服务端确认（最多 `5s`），随后以脱离当前会话的隐藏进程方式拉起 `opennofrp-client.exe _restart-service -name OpenNoFrpClient -exe <当前路径>`，并取消自身会话上下文退出（非服务前台运行模式下则直接关闭规则、启动新进程后退出）。
+- **面板远程一键更新**：客户端替换文件后，通过控制流回报 `restarting` 并等待服务端确认（最多 `5s`），随后以脱离当前会话的隐藏进程方式拉起 `opennofrp-client.exe _restart-service -name OpenNoFrpClient -exe <当前路径>`（辅助进程输出记录到 `<stateDir>\logs\update-restart.log`），并保持当前旧服务在线等待辅助进程通过 SCM 发送优雅停止指令（若辅助进程启动失败则立即还原 `.bak` 防止失联；非服务前台运行模式下则先拉起新进程，确认启动成功后再关闭规则并退出，失败则回滚旧版继续运行）。
 - **6 秒 PID 稳定性校验与回滚**：重启辅助逻辑先通过 SCM 停止旧服务（超时 `15s`）→ 启动新二进制（超时 `15s`）并记录 `initialPID` → 每 `500ms` 查询一次服务状态、连续 **`12` 次（共 `6` 秒）** 验证服务始终处于 `Running` 且 `ProcessId == initialPID`。若停止/启动失败或 6 秒内进程退出、崩溃重拉导致 PID 变化，自动停止服务、从 `.bak` 还原旧版 `.exe` 并重新启动旧版本服务。
 
 ### 3. `gh.exe` 系统 `PATH` 要求
@@ -234,7 +234,7 @@ Windows 禁止删除或覆盖正在运行的 `.exe` 映像，但允许在同目�
    ```powershell
    netstat -ano -p TCP | Select-String ":<你的服务端口>\s"
    ```
-   若只看到 `127.0.0.1:<端口>` 而没有 `0.0.0.0:<端口>`（或 `10.204.0.2:<端口>`），客户端会记录回退告警并改走普通转发。请调整本地服务监听 `0.0.0.0`，或改用 Proxy Protocol / HTTP `X-Forwarded-For`。
+   若只看到 `127.0.0.1:<端口>`（或 `[::1]:<端口>`）而没有 `0.0.0.0:<端口>`、双栈 `[::]:<端口>`（或 `10.204.0.2:<端口>`），客户端会记录回退告警并改走普通转发。请调整本地服务监听 `0.0.0.0`（或双栈 `[::]`），或改用 Proxy Protocol / HTTP `X-Forwarded-For`。
 2. **确认协议与访客地址**：仅支持 IPv4 TCP + 公网单播 IPv4 访客；UDP 或 IPv6 访客不会走 Wintun 源 IP 保留。
 3. **检查防火墙规则 `OpenNoFrp-Inbound`**：
    ```powershell
@@ -245,17 +245,17 @@ Windows 禁止删除或覆盖正在运行的 `.exe` 映像，但允许在同目�
 
 ### 3. 日志在哪里、如何实时查看？
 
-- 服务模式默认日志位于 `%ProgramData%\OpenNoFrp\client\logs\client.log`（因 NTFS ACL 仅允许 `SYSTEM` 和 `Administrators` 访问，需使用**管理员 PowerShell** 读取）：
+- 服务模式默认日志位于 `<stateDir>\logs\client.log`（默认 `%ProgramData%\OpenNoFrp\client\logs\client.log`，因 NTFS ACL 仅允许 `SYSTEM` 和 `Administrators` 访问，需使用**管理员 PowerShell** 读取）：
   ```powershell
   Get-Content -Path "$env:ProgramData\OpenNoFrp\client\logs\client.log" -Tail 50 -Wait
   ```
-- 若在 `client.toml` 中自定义了 `[log] file`，请改查自定义路径；若将日志级别调为 `debug`，可查看每条连接的回退细节。
+- 若部署时自定义了 `-DataDir` / `-state-dir` 或在 `client.toml` 中显式设置了 `[log] file`，请改查对应路径；远程更新重启辅助日志位于同目录的 `update-restart.log`；将日志级别调为 `debug` 可查看每条连接的回退细节。
 
 ### 4. 如何避免任何文件落入 C 盘？
 
-1. 使用 `install/windows-client-install.ps1` 时显式指定 `-InstallDir 'D:\OpenNoFrp\client'` 与 `-DataDir 'D:\OpenNoFrp\data\client'`；
-2. 编辑 `D:\OpenNoFrp\data\client\client.toml`，在 `[log]` 段显式指定 `file = "D:\\OpenNoFrp\\data\\client\\logs\\client.log"`，避免服务默认在 `%ProgramData%` 下创建日志；
-3. 后续升级或卸载时，同样传入对应的 `-InstallDir` 与 `-DataDir` 参数。
+1. 使用 `install/windows-client-install.ps1` 时显式指定 `-InstallDir 'D:\OpenNoFrp\client'` 与 `-DataDir 'D:\OpenNoFrp\data\client'`；若使用管理面板 `/install_client.ps1` 一键接入，执行前先设置 `$env:OPENNOFRP_INSTALL_DIR = 'D:\OpenNoFrp\client'` 与 `$env:OPENNOFRP_DATA_DIR = 'D:\OpenNoFrp\data\client'`；
+2. 服务模式默认日志（`<stateDir>\logs\client.log`）、更新重启日志（`<stateDir>\logs\update-restart.log`）以及 Wintun 驱动解压目录（`<stateDir>\drivers\...`）均自动派生自 `-state-dir` / `-DataDir`，无需额外在 `client.toml` 中手动覆盖 `[log] file`；在线自更新校验发布证明的临时目录也会优先使用 `$env:OPENNOFRP_UPDATER_TMPDIR` 或程序所在目录（不占用 C 盘系统临时目录）；
+3. 后续升级或卸载时，同样传入对应的 `-InstallDir` 与 `-DataDir` 参数（或保持上述环境变量一致）。
 
 ### 5. 更新失败提示 `release attestation verification (GitHub CLI required)`
 

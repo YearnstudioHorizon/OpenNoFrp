@@ -114,17 +114,51 @@ func parseClientOptions(args []string) (clientOptions, error) {
 	}, nil
 }
 
-func resolveLogFile(cfgLogFile string, isService bool) string {
+func defaultServiceLogFile(stateDir string) string {
+	if dir := strings.TrimSpace(stateDir); dir != "" {
+		return filepath.Join(dir, "logs", "client.log")
+	}
+	return config.DefaultLogFile()
+}
+
+func updateRestartLogFile(stateDir string) string {
+	if dir := strings.TrimSpace(stateDir); dir != "" {
+		return filepath.Join(dir, "logs", "update-restart.log")
+	}
+	return filepath.Join(filepath.Dir(config.DefaultLogFile()), "update-restart.log")
+}
+
+func resolveLogFile(cfgLogFile, stateDir string, isService bool) string {
 	logFile := strings.TrimSpace(cfgLogFile)
 	if logFile == "" && isService {
-		return config.DefaultLogFile()
+		return defaultServiceLogFile(stateDir)
 	}
 	return logFile
 }
 
-func openLogger(cfg *config.Config, isService bool) (*slog.Logger, io.Closer, error) {
-	logFile := resolveLogFile(cfg.Log.File, isService)
+func openLogger(cfg *config.Config, stateDir string, isService bool) (*slog.Logger, io.Closer, error) {
+	logFile := resolveLogFile(cfg.Log.File, stateDir, isService)
 	return logutil.NewLogger(cfg.Log.Level, logFile, !isService)
+}
+
+func ensureStateDir(stateDir string, logger *slog.Logger) {
+	dir := strings.TrimSpace(stateDir)
+	if dir == "" {
+		return
+	}
+	_, statErr := os.Stat(dir)
+	created := os.IsNotExist(statErr)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		if logger != nil {
+			logger.Warn("failed to create state dir", "dir", dir, "error", err)
+		}
+		return
+	}
+	if created {
+		if err := winsec.RestrictDir(dir); err != nil && logger != nil {
+			logger.Warn("failed to restrict state dir ACL", "dir", dir, "error", err)
+		}
+	}
 }
 
 func resolveExecutable() (string, error) {
@@ -157,7 +191,7 @@ func runClient(args []string) error {
 			execErr:    execErr,
 		}
 		if err := svc.Run(updater.WindowsClientServiceName, handler); err != nil {
-			logBootstrapError(true, "failed to run Windows service", err)
+			logBootstrapError(true, opts.stateDir, "failed to run Windows service", err)
 			return err
 		}
 		return nil
@@ -183,13 +217,13 @@ func runClientSession(
 ) error {
 	cfg, err := config.Load(opts.configPath)
 	if err != nil {
-		logBootstrapError(isService, fmt.Sprintf("failed to load config %s", opts.configPath), err)
+		logBootstrapError(isService, opts.stateDir, fmt.Sprintf("failed to load config %s", opts.configPath), err)
 		return err
 	}
 
-	logger, logCloser, err := openLogger(cfg, isService)
+	logger, logCloser, err := openLogger(cfg, opts.stateDir, isService)
 	if err != nil {
-		logBootstrapError(isService, "failed to initialize logger", err)
+		logBootstrapError(isService, opts.stateDir, "failed to initialize logger", err)
 		return err
 	}
 	defer func() {
@@ -198,11 +232,7 @@ func runClientSession(
 
 	_ = os.Setenv("OPENNOFRP_CLIENT_CONFIG", opts.configPath)
 
-	if err := os.MkdirAll(opts.stateDir, 0o700); err != nil {
-		logger.Warn("failed to create state dir", "dir", opts.stateDir, "error", err)
-	} else if err := winsec.RestrictDir(opts.stateDir); err != nil {
-		logger.Warn("failed to restrict state dir ACL", "dir", opts.stateDir, "error", err)
-	}
+	ensureStateDir(opts.stateDir, logger)
 
 	rules := rulesync.New(logger, opts.stateDir)
 	rules.StrictSourceIP = cfg.Server.StrictSourceIP
@@ -236,26 +266,29 @@ func runClientSession(
 				if targetService == "" {
 					targetService = updater.WindowsClientServiceName
 				}
-				if err := spawnServiceRestartHelper(executable, targetService); err != nil {
+				helperLogPath := updateRestartLogFile(opts.stateDir)
+				if err := spawnServiceRestartHelper(executable, targetService, helperLogPath, logger); err != nil {
 					return errors.Join(err, updater.RestorePrevious(executable))
 				}
-				cancel()
+				// 保持当前旧服务在线，等待 detached helper 通过 SCM 优雅发送 svc.Stop；
+				// 即使新版 helper 启动崩溃或被拦截，旧服务仍保持在线不会永久失联。
+				logger.Info("已启动 Windows 服务重启辅助进程，保持当前服务在线等待 SCM 优雅停止",
+					"service", targetService,
+					"helper_log", helperLogPath,
+				)
 				return nil
 			}
 
-			closeRules()
-			cmd := exec.Command(executable, os.Args[1:]...)
-			cmd.Stdin = os.Stdin
-			cmd.Stdout = os.Stdout
-			cmd.Stderr = os.Stderr
-			if err := cmd.Start(); err != nil {
-				return errors.Join(err, updater.RestorePrevious(executable))
-			}
-			if cmd.Process != nil {
-				_ = cmd.Process.Release()
-			}
-			cancel()
-			return nil
+			return restartForegroundProcess(
+				executable,
+				os.Args[1:],
+				nil,
+				updater.RestorePrevious,
+				func() {
+					closeRules()
+					cancel()
+				},
+			)
 		}
 	}
 
@@ -274,6 +307,41 @@ func runClientSession(
 	return nil
 }
 
+func restartForegroundProcess(
+	executable string,
+	args []string,
+	startFn func(*exec.Cmd) error,
+	restoreFn func(string) error,
+	onStarted func(),
+) error {
+	cmd := exec.Command(executable, args...)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if startFn == nil {
+		startFn = func(c *exec.Cmd) error { return c.Start() }
+	}
+	if err := startFn(cmd); err != nil {
+		if restoreFn != nil {
+			if rollbackErr := restoreFn(executable); rollbackErr != nil {
+				return errors.Join(
+					fmt.Errorf("启动新版本进程失败: %w", err),
+					fmt.Errorf("回滚旧版本失败: %w", rollbackErr),
+				)
+			}
+			return fmt.Errorf("启动新版本进程失败（已回滚旧版本，当前进程保持运行）: %w", err)
+		}
+		return fmt.Errorf("启动新版本进程失败: %w", err)
+	}
+	if cmd.Process != nil {
+		_ = cmd.Process.Release()
+	}
+	if onStarted != nil {
+		onStarted()
+	}
+	return nil
+}
+
 func runRestartServiceHelper(args []string) error {
 	fs := flag.NewFlagSet("_restart-service", flag.ContinueOnError)
 	name := fs.String("name", updater.WindowsClientServiceName, "Windows service name")
@@ -281,14 +349,23 @@ func runRestartServiceHelper(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	fmt.Fprintf(os.Stderr, "[%s] starting service restart helper: service=%s exe=%s\n",
+		time.Now().Format(time.RFC3339), *name, *exe)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	return updater.RestartWindowsService(ctx, *name, *exe)
+	if err := updater.RestartWindowsService(ctx, *name, *exe); err != nil {
+		fmt.Fprintf(os.Stderr, "[%s] service restart helper failed: %v\n",
+			time.Now().Format(time.RFC3339), err)
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "[%s] service restart helper succeeded: service=%s\n",
+		time.Now().Format(time.RFC3339), *name)
+	return nil
 }
 
-func logBootstrapError(isService bool, msg string, err error) {
+func logBootstrapError(isService bool, stateDir, msg string, err error) {
 	if isService {
-		if bootLogger, closer, lerr := logutil.NewLogger("error", config.DefaultLogFile(), false); lerr == nil {
+		if bootLogger, closer, lerr := logutil.NewLogger("error", defaultServiceLogFile(stateDir), false); lerr == nil {
 			bootLogger.Error(msg, "error", err)
 			_ = closer.Close()
 			return

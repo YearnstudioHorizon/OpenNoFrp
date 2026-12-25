@@ -105,6 +105,13 @@ func initServerLogger(cfg *config.Config) (*slog.Logger, io.Closer, error) {
 }
 
 func runServer() {
+	if execPath, err := os.Executable(); err == nil {
+		if resolved, err := filepath.EvalSymlinks(execPath); err == nil {
+			execPath = resolved
+		}
+		updater.CleanupStaleBackup(execPath)
+	}
+
 	var (
 		configPath = config.DefaultConfigPath()
 	)
@@ -688,13 +695,24 @@ func hostFromAddr(bindAddr string) string {
 	return bindAddr
 }
 
+func windowsProgramDataDir() string {
+	for _, key := range []string{"ProgramData", "ALLUSERSPROFILE"} {
+		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+			return v
+		}
+	}
+	drive := strings.TrimSpace(os.Getenv("SystemDrive"))
+	if drive == "" {
+		drive = `C:\`
+	} else if !strings.HasSuffix(drive, `\`) && !strings.HasSuffix(drive, `/`) {
+		drive += `\`
+	}
+	return filepath.Join(drive, "ProgramData")
+}
+
 func sshdConfigPath() string {
 	if runtime.GOOS == "windows" {
-		programData := strings.TrimSpace(os.Getenv("ProgramData"))
-		if programData == "" {
-			programData = `C:\ProgramData`
-		}
-		return filepath.Join(programData, "ssh", "sshd_config")
+		return filepath.Join(windowsProgramDataDir(), "ssh", "sshd_config")
 	}
 	return "/etc/ssh/sshd_config"
 }
@@ -753,11 +771,54 @@ func ensureAdminSeeded(ctx context.Context, st *store.Store, cfg *config.Config,
 	}
 	fmt.Printf("\n=== opennofrp: initial admin account ===\nusername: admin\npassword: %s\nchange it in the panel after first login\n\n", initialPassword)
 	pwFile := strings.TrimSuffix(cfg.Server.DBPath, ".db") + "-initial-password.txt"
-	if err := os.WriteFile(pwFile, []byte("username=admin\npassword="+initialPassword+"\n"), 0o600); err == nil {
-		if rerr := winsec.RestrictFile(pwFile); rerr != nil {
-			logger.Warn("failed to restrict initial admin password file", "path", pwFile, "error", rerr)
-		}
+	if err := writePrivateFile(pwFile, []byte("username=admin\npassword="+initialPassword+"\n")); err != nil {
+		logger.Warn("failed to write initial admin password file", "path", pwFile, "error", err)
+	} else {
 		logger.Info("initial admin password written", "path", pwFile)
+	}
+	return nil
+}
+
+// writePrivateFile 先创建空临时文件并施加私有 ACL/0600 权限，再写入敏感内容并原子重命名，
+// 消除明文凭据在落盘与权限收敛之间的可读时间窗。
+func writePrivateFile(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := winsec.EnsurePrivateDir(dir); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".opennofrp-secret-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := winsec.RestrictFile(tmpPath); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	if err := winsec.RestrictFile(path); err != nil {
+		return err
 	}
 	return nil
 }

@@ -16,6 +16,8 @@ import (
 	"sync"
 
 	"golang.org/x/sys/windows"
+
+	"opennofrp/pkg/winsec"
 )
 
 var (
@@ -36,15 +38,16 @@ func embeddedHash8() string {
 // keeping the DLL basename "wintun.dll" so golang.zx2c4.com/wintun's
 // LoadLibraryEx("wintun.dll", ...) resolves the already-loaded module.
 func DriverPath(stateDir string) (string, error) {
-	if strings.TrimSpace(stateDir) == "" {
+	trimmed := strings.TrimSpace(stateDir)
+	if trimmed == "" {
 		executable, err := os.Executable()
 		if err != nil {
 			return "", err
 		}
-		return filepath.Join(filepath.Dir(executable), "wintun.dll"), nil
+		return filepath.Abs(filepath.Join(filepath.Dir(executable), "wintun.dll"))
 	}
 	dirName := fmt.Sprintf("wintun-%s-%s-%s", WintunVersion, runtime.GOARCH, embeddedHash8())
-	return filepath.Join(stateDir, "drivers", dirName, "wintun.dll"), nil
+	return filepath.Abs(filepath.Join(trimmed, "drivers", dirName, "wintun.dll"))
 }
 
 // EnsureLoaded extracts (if missing), byte-verifies, and safely loads the
@@ -52,26 +55,27 @@ func DriverPath(stateDir string) (string, error) {
 // differ from the embedded binary are never overwritten and return
 // ErrDriverMismatch.
 func EnsureLoaded(stateDir string) (string, error) {
+	loadMu.Lock()
+	defer loadMu.Unlock()
+
+	if loadedHandle != 0 {
+		return loadedPath, nil
+	}
+
 	legacyMode := strings.TrimSpace(stateDir) == ""
 	dllPath, err := DriverPath(stateDir)
 	if err != nil {
 		return "", err
 	}
 
-	loadMu.Lock()
-	defer loadMu.Unlock()
-
 	if err := ensureExtracted(dllPath, wintunDLL, legacyMode); err != nil {
 		return "", err
-	}
-	if loadedHandle != 0 {
-		return dllPath, nil
 	}
 
 	handle, err := windows.LoadLibraryEx(
 		dllPath,
 		0,
-		windows.LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|windows.LOAD_LIBRARY_SEARCH_SYSTEM32,
+		windows.LOAD_LIBRARY_SEARCH_SYSTEM32,
 	)
 	if err != nil {
 		return "", fmt.Errorf("load wintun driver %s: %w", dllPath, err)
@@ -94,8 +98,15 @@ func ensureExtracted(dllPath string, expected []byte, legacyMode bool) error {
 	}
 
 	dir := filepath.Dir(dllPath)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	_, dirStatErr := os.Stat(dir)
+	dirCreated := os.IsNotExist(dirStatErr)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
+	}
+	if !legacyMode && dirCreated {
+		if err := winsec.RestrictDir(dir); err != nil {
+			return fmt.Errorf("restrict wintun driver dir %s: %w", dir, err)
+		}
 	}
 
 	tmp, err := os.CreateTemp(dir, ".wintun-*.dll")
@@ -112,6 +123,11 @@ func ensureExtracted(dllPath string, expected []byte, legacyMode bool) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
+	if !legacyMode {
+		if err := winsec.RestrictFile(tmpPath); err != nil {
+			return fmt.Errorf("restrict temp wintun driver %s: %w", tmpPath, err)
+		}
+	}
 	if err := os.Rename(tmpPath, dllPath); err != nil {
 		// Another process may have extracted and locked the exact same DLL concurrently.
 		if recheck, rerr := os.ReadFile(dllPath); rerr == nil {
@@ -121,6 +137,11 @@ func ensureExtracted(dllPath string, expected []byte, legacyMode bool) error {
 			return mismatchError(dllPath, legacyMode)
 		}
 		return err
+	}
+	if !legacyMode {
+		if err := winsec.RestrictFile(dllPath); err != nil {
+			return fmt.Errorf("restrict wintun driver %s: %w", dllPath, err)
+		}
 	}
 	return nil
 }

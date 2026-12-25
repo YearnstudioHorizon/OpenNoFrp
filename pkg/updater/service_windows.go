@@ -16,11 +16,14 @@ import (
 )
 
 var (
-	windowsServiceStopTimeout  = 15 * time.Second
-	windowsServiceStartTimeout = 15 * time.Second
-	windowsServicePollInterval = 250 * time.Millisecond
-	windowsServiceHealthChecks = 12 // 12 * 500ms = 6 seconds
-	windowsServiceHealthTick   = 500 * time.Millisecond
+	windowsServiceStopTimeout      = 15 * time.Second
+	windowsServiceStartTimeout     = 15 * time.Second
+	windowsServicePollInterval     = 250 * time.Millisecond
+	windowsServiceHealthChecks     = 12 // 12 * 500ms = 6 seconds
+	windowsServiceHealthTick       = 500 * time.Millisecond
+	windowsServiceRestoreAttempts  = 5
+	windowsServiceRestoreRetryWait = 200 * time.Millisecond
+	windowsServiceRestoreFn        = RestorePrevious
 )
 
 type windowsServiceHandle interface {
@@ -37,7 +40,13 @@ func maybeRestartInstalledService(ctx context.Context, component, execPath strin
 		return false, nil
 	}
 	managed, err := isManagedWindowsServiceRunning(serviceName, execPath)
-	if err != nil || !managed {
+	if err != nil {
+		if errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !managed {
 		return false, nil
 	}
 	return true, RestartWindowsService(ctx, serviceName, execPath)
@@ -56,11 +65,20 @@ func isManagedWindowsServiceRunning(serviceName, execPath string) (bool, error) 
 	}
 	defer s.Close()
 
-	if cfg, err := s.Config(); err == nil {
-		svcExe := extractWindowsServiceExecutable(cfg.BinaryPathName)
-		if svcExe != "" && !sameWindowsPath(svcExe, execPath) {
+	return isManagedWindowsServiceHandleRunning(s, execPath)
+}
+
+func isManagedWindowsServiceHandleRunning(s windowsServiceHandle, execPath string) (bool, error) {
+	cfg, err := s.Config()
+	if err != nil {
+		if errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
 			return false, nil
 		}
+		return false, fmt.Errorf("query Windows service config: %w", err)
+	}
+	svcExe := extractWindowsServiceExecutable(cfg.BinaryPathName)
+	if svcExe == "" || !sameWindowsPath(svcExe, execPath) {
+		return false, nil
 	}
 
 	status, err := s.Query()
@@ -112,19 +130,25 @@ func restartWindowsServiceHandle(ctx context.Context, s windowsServiceHandle, se
 	}
 
 	if err := check(); err != nil {
-		rollbackBudget := windowsServiceStopTimeout + windowsServiceStartTimeout + 5*time.Second
+		rollbackBudget := windowsServiceStopTimeout + windowsServiceStartTimeout +
+			time.Duration(windowsServiceRestoreAttempts)*windowsServiceRestoreRetryWait + 5*time.Second
 		rollbackCtx, cancelRollback := context.WithTimeout(context.WithoutCancel(ctx), rollbackBudget)
 		defer cancelRollback()
 
-		if stopErr := stopWindowsService(rollbackCtx, s, serviceName, windowsServiceStopTimeout); stopErr != nil {
+		if stopErr := stopWindowsServiceForRollback(rollbackCtx, s, serviceName, windowsServiceStopTimeout); stopErr != nil {
 			return errors.Join(err, fmt.Errorf("rollback stop %s: %w", serviceName, stopErr))
 		}
 		if execPath == "" {
-			if cfg, cfgErr := s.Config(); cfgErr == nil {
-				execPath = extractWindowsServiceExecutable(cfg.BinaryPathName)
+			cfg, cfgErr := s.Config()
+			if cfgErr != nil {
+				return errors.Join(err, fmt.Errorf("rollback query service %s config: %w", serviceName, cfgErr))
+			}
+			execPath = extractWindowsServiceExecutable(cfg.BinaryPathName)
+			if execPath == "" {
+				return errors.Join(err, fmt.Errorf("rollback resolve service %s executable: empty binary path", serviceName))
 			}
 		}
-		if rollbackErr := RestorePrevious(execPath); rollbackErr != nil {
+		if rollbackErr := restoreWindowsServiceExecutable(rollbackCtx, s, serviceName, execPath); rollbackErr != nil {
 			return errors.Join(err, fmt.Errorf("rollback restore previous executable: %w", rollbackErr))
 		}
 		if _, restartErr := startWindowsService(rollbackCtx, s, serviceName, windowsServiceStartTimeout); restartErr != nil {
@@ -135,11 +159,69 @@ func restartWindowsServiceHandle(ctx context.Context, s windowsServiceHandle, se
 	return nil
 }
 
+// stopWindowsServiceForRollback stops the service and confirms via a follow-up
+// poll that SCM auto-recovery did not immediately relaunch it before rolling
+// back the binary on disk.
+func stopWindowsServiceForRollback(ctx context.Context, s windowsServiceHandle, serviceName string, timeout time.Duration) error {
+	stopCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	for {
+		if err := stopWindowsService(stopCtx, s, serviceName, timeout); err != nil {
+			return err
+		}
+		timer := time.NewTimer(windowsServicePollInterval)
+		select {
+		case <-stopCtx.Done():
+			timer.Stop()
+			return fmt.Errorf("timed out confirming service %s stopped for rollback: %w", serviceName, stopCtx.Err())
+		case <-timer.C:
+		}
+		status, err := s.Query()
+		if err != nil {
+			return fmt.Errorf("confirm service %s stopped before rollback: %w", serviceName, err)
+		}
+		if status.State == svc.Stopped {
+			return nil
+		}
+	}
+}
+
+func restoreWindowsServiceExecutable(ctx context.Context, s windowsServiceHandle, serviceName, execPath string) error {
+	attempts := windowsServiceRestoreAttempts
+	if attempts < 1 {
+		attempts = 1
+	}
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		if err := windowsServiceRestoreFn(execPath); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+		if i+1 == attempts {
+			break
+		}
+		if status, qErr := s.Query(); qErr == nil && status.State != svc.Stopped {
+			_ = stopWindowsService(ctx, s, serviceName, windowsServiceStopTimeout)
+		}
+		timer := time.NewTimer(windowsServiceRestoreRetryWait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return errors.Join(lastErr, ctx.Err())
+		case <-timer.C:
+		}
+	}
+	return lastErr
+}
+
 func stopWindowsService(ctx context.Context, s windowsServiceHandle, serviceName string, timeout time.Duration) error {
 	stopCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	stopSent := false
+	var stopSentPID uint32
 	ticker := time.NewTicker(windowsServicePollInterval)
 	defer ticker.Stop()
 
@@ -154,9 +236,12 @@ func stopWindowsService(ctx context.Context, s windowsServiceHandle, serviceName
 		case svc.StopPending:
 			stopSent = true
 		case svc.StartPending, svc.ContinuePending, svc.PausePending:
-			// Service is in a transitional state; wait briefly before retrying Stop.
+			// Service is in a transitional state (possibly SCM auto-restarting);
+			// clear stopSent so we issue Stop once it transitions to Running.
+			stopSent = false
+			stopSentPID = 0
 		default:
-			if !stopSent {
+			if !stopSent || (status.ProcessId != 0 && stopSentPID != 0 && status.ProcessId != stopSentPID) {
 				if _, err := s.Control(svc.Stop); err != nil {
 					if errors.Is(err, windows.ERROR_SERVICE_NOT_ACTIVE) {
 						return nil
@@ -166,6 +251,7 @@ func stopWindowsService(ctx context.Context, s windowsServiceHandle, serviceName
 					}
 				} else {
 					stopSent = true
+					stopSentPID = status.ProcessId
 				}
 			}
 		}
@@ -180,7 +266,11 @@ func stopWindowsService(ctx context.Context, s windowsServiceHandle, serviceName
 
 func startWindowsService(ctx context.Context, s windowsServiceHandle, serviceName string, timeout time.Duration) (uint32, error) {
 	if err := s.Start(); err != nil {
-		return 0, fmt.Errorf("start service %s: %w", serviceName, err)
+		// SCM 2-second auto-recovery may have already started the service; treat
+		// ERROR_SERVICE_ALREADY_RUNNING (1056) as started and query its PID below.
+		if !errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING) {
+			return 0, fmt.Errorf("start service %s: %w", serviceName, err)
+		}
 	}
 
 	startCtx, cancel := context.WithTimeout(ctx, timeout)

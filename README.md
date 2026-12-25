@@ -14,7 +14,7 @@ OpenNoFrp 在 Linux 上采用**本地 TPROXY 透明代理**、在 macOS 上采�
 |---|---|---|---|---|---|
 | **Linux** (`amd64` / `arm64`) | ✅ 推荐（systemd） | ✅ 完整支持 | ✅ 完整支持 | systemd | TPROXY + 策略路由 + netns-worker；支持宿主机与 Docker bridge 容器的 TCP / UDP |
 | **macOS** (`amd64` / `arm64`) | ✅ 编译与运行支持 | ✅ 完整支持 | — | launchd | root 权限下通过 utun + 默认 PF `com.apple/*` 锚点保留 IPv4 访客到 IPv4 回环后端的 TCP 来源地址；其余回退普通转发 |
-| **Windows** (`amd64` / `arm64` / `386`) | ✅ 编译与运行支持（前台） | ✅ 完整支持 | ✅ 完整支持 | 原生 Windows SCM（`OpenNoFrpClient`，无 WinSW/NSSM） | 管理员权限下通过 Wintun (`10.204.0.2/30`) + gVisor 保留监听 `0.0.0.0`（或 Wintun IP）的 IPv4 TCP 真实源 IP；仅监听 `127.0.0.1`、UDP、IPv6 或非管理员自动回退普通转发（`strict_source_ip = true` 时拒连），详见 [Windows 适配方案](docs/06-Windows适配方案.md) |
+| **Windows** (`amd64` / `arm64` / `386`) | ✅ 编译与运行支持（前台） | ✅ 完整支持 | ✅ 完整支持 | 原生 Windows SCM（`OpenNoFrpClient`，无 WinSW/NSSM） | 管理员权限下通过 Wintun (`10.204.0.2/30`) + gVisor 保留监听 `0.0.0.0`、双栈 `[::]`（或 Wintun IP `10.204.0.2`）的 IPv4 TCP 真实源 IP；仅监听 `127.0.0.1` / `::1`、UDP、IPv6 或非管理员自动回退普通转发（`strict_source_ip = true` 时拒连），详见 [Windows 适配方案](docs/06-Windows适配方案.md) |
 
 ## 快速开始与一键安装
 
@@ -43,7 +43,7 @@ gh attestation verify linux-server-install.sh --repo "$repo" \
 
 macOS 通过 launchd 托管。开启规则的「保留来源 IP」后，运行在 root 权限下的 macOS 客户端可以通过 utun 和默认 PF 的 `com.apple/*` 锚点，将访客 IPv4 地址保留到 IPv4 回环后端。IPv6 访客、非回环目标或 PF 初始化失败时默认使用普通转发。
 
-Windows 客户端原生集成 Windows SCM 服务（服务名 `OpenNoFrpClient`，无需 WinSW/NSSM），除面板 HTTPS 一键接入外，也支持离线/自定义盘符安装脚本 `install/windows-client-install.ps1`、白名单卸载脚本 `install/windows-client-uninstall.ps1` 以及内置 `opennofrp-client.exe service <install|uninstall|start|stop|status>` 命令。在管理员 / `LocalSystem` 权限下，开启「保留来源 IP」时通过 Wintun + gVisor 透明保留监听 `0.0.0.0`（或 `10.204.0.2`）的 IPv4 TCP 服务真实源 IP；仅监听 `127.0.0.1` 的独占服务、UDP、IPv6 访客或非管理员模式默认平滑回退普通转发（推荐改用 Proxy Protocol v1/v2 或 HTTP `X-Forwarded-For`）。若后端依赖源 IP 授权，可在客户端设置 `[server] strict_source_ip = true`，让要求保留来源 IP 的规则在无法保留时直接拒绝连接。完整部署与排查见 [Windows 适配方案](docs/06-Windows适配方案.md)。
+Windows 客户端原生集成 Windows SCM 服务（服务名 `OpenNoFrpClient`，无需 WinSW/NSSM），除面板 HTTPS 一键接入（支持预先设置 `$env:OPENNOFRP_INSTALL_DIR` / `$env:OPENNOFRP_DATA_DIR` 自定义安装与数据目录）外，也支持离线/自定义盘符安装脚本 `install/windows-client-install.ps1`、白名单卸载脚本 `install/windows-client-uninstall.ps1` 以及内置 `opennofrp-client.exe service <install|uninstall|start|stop|status>` 命令。在管理员 / `LocalSystem` 权限下，开启「保留来源 IP」时通过 Wintun + gVisor 透明保留监听 `0.0.0.0`、双栈 `[::]`（或 `10.204.0.2`）的 IPv4 TCP 服务真实源 IP；仅监听 `127.0.0.1` / `::1` 的独占服务、UDP、IPv6 访客或非管理员模式默认平滑回退普通转发（推荐改用 Proxy Protocol v1/v2 或 HTTP `X-Forwarded-For`）。若后端依赖源 IP 授权，可在客户端设置 `[server] strict_source_ip = true`，让要求保留来源 IP 的规则在无法保留时直接拒绝连接。完整部署与排查见 [Windows 适配方案](docs/06-Windows适配方案.md)。
 
 ## 服务端一键迁移（点对点）
 

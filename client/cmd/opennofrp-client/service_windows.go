@@ -8,11 +8,14 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
@@ -20,14 +23,43 @@ import (
 
 	"opennofrp/client/internal/config"
 	"opennofrp/pkg/updater"
+	"opennofrp/pkg/winsec"
 )
 
 const (
-	windowsServiceDisplayName = "OpenNoFrp Client"
-	windowsServiceDescription = "OpenNoFrp 内网穿透客户端服务"
-	serviceControlTimeout     = 15 * time.Second
-	servicePollInterval       = 250 * time.Millisecond
+	windowsServiceDisplayName     = "OpenNoFrp Client"
+	windowsServiceDescription     = "OpenNoFrp 内网穿透客户端服务"
+	serviceControlTimeout         = 15 * time.Second
+	servicePollInterval           = 250 * time.Millisecond
+	servicePendingWaitHintMS      = 10000
+	serviceStopCheckPointInterval = 2 * time.Second
 )
+
+type serviceManager interface {
+	OpenService(name string) (managedService, error)
+	CreateService(name, exepath string, c mgr.Config, args ...string) (managedService, error)
+}
+
+type managedService interface {
+	Config() (mgr.Config, error)
+	UpdateConfig(c mgr.Config) error
+	SetRecoveryActions(recoveryActions []mgr.RecoveryAction, resetPeriod uint32) error
+	SetRecoveryActionsOnNonCrashFailures(flag bool) error
+	Delete() error
+	Close() error
+}
+
+type realServiceManager struct {
+	m *mgr.Mgr
+}
+
+func (r realServiceManager) OpenService(name string) (managedService, error) {
+	return r.m.OpenService(name)
+}
+
+func (r realServiceManager) CreateService(name, exepath string, c mgr.Config, args ...string) (managedService, error) {
+	return r.m.CreateService(name, exepath, c, args...)
+}
 
 type serviceCommand struct {
 	Action     string
@@ -102,24 +134,21 @@ func runServiceCommand(args []string) error {
 	}
 }
 
+func buildServiceBinaryPathName(execPath string, args ...string) string {
+	cmd := syscall.EscapeArg(execPath)
+	if !strings.HasPrefix(cmd, `"`) {
+		cmd = `"` + cmd + `"`
+	}
+	for _, arg := range args {
+		cmd += " " + syscall.EscapeArg(arg)
+	}
+	return cmd
+}
+
 func installWindowsService(cmd serviceCommand) error {
 	execPath, err := resolveExecutable()
 	if err != nil {
 		return fmt.Errorf("解析当前可执行文件路径失败: %w", err)
-	}
-	cfgPath := cmd.ConfigPath
-	if cfgPath == "" {
-		cfgPath = config.DefaultConfigPath()
-	}
-	if abs, err := filepath.Abs(cfgPath); err == nil {
-		cfgPath = abs
-	}
-	stateDir := cmd.StateDir
-	if stateDir == "" {
-		stateDir = config.DefaultStateDir()
-	}
-	if abs, err := filepath.Abs(stateDir); err == nil {
-		stateDir = abs
 	}
 
 	m, err := mgr.Connect()
@@ -128,26 +157,83 @@ func installWindowsService(cmd serviceCommand) error {
 	}
 	defer m.Disconnect()
 
-	if existing, err := m.OpenService(cmd.Name); err == nil {
-		_ = existing.Close()
-		return fmt.Errorf("服务 %s 已存在，如需重新安装请先执行 service uninstall", cmd.Name)
+	updated, cfgPath, stateDir, err := installWindowsServiceWithMgr(realServiceManager{m: m}, cmd, execPath)
+	if err != nil {
+		return err
 	}
 
-	s, err := m.CreateService(
-		cmd.Name,
-		execPath,
-		mgr.Config{
-			DisplayName: windowsServiceDisplayName,
-			Description: windowsServiceDescription,
-			StartType:   mgr.StartAutomatic,
-		},
-		"-c", cfgPath,
-		"-state-dir", stateDir,
-	)
-	if err != nil {
-		return fmt.Errorf("创建 Windows 服务 %s 失败: %w", cmd.Name, err)
+	verb := "已安装"
+	if updated {
+		verb = "已更新"
 	}
-	defer s.Close()
+	fmt.Printf("%s Windows 服务 %s (%s)\n  可执行文件: %s\n  配置文件: %s\n  状态目录: %s\n",
+		verb, cmd.Name, windowsServiceDisplayName, execPath, cfgPath, stateDir)
+	return nil
+}
+
+func installWindowsServiceWithMgr(m serviceManager, cmd serviceCommand, execPath string) (updated bool, cfgPath string, stateDir string, err error) {
+	cfgPath = cmd.ConfigPath
+	if cfgPath == "" {
+		cfgPath = config.DefaultConfigPath()
+	}
+	if abs, absErr := filepath.Abs(cfgPath); absErr == nil {
+		cfgPath = abs
+	}
+	stateDir = cmd.StateDir
+	if stateDir == "" {
+		stateDir = config.DefaultStateDir()
+	}
+	if abs, absErr := filepath.Abs(stateDir); absErr == nil {
+		stateDir = abs
+	}
+
+	serviceArgs := []string{"-c", cfgPath, "-state-dir", stateDir}
+
+	var s managedService
+	existing, openErr := m.OpenService(cmd.Name)
+	if openErr == nil {
+		s = existing
+		updated = true
+		defer s.Close()
+
+		cfg, cfgErr := s.Config()
+		if cfgErr != nil {
+			return false, cfgPath, stateDir, fmt.Errorf("读取已有服务 %s 配置失败: %w", cmd.Name, cfgErr)
+		}
+		if cfg.ServiceType == 0 {
+			cfg.ServiceType = windows.SERVICE_WIN32_OWN_PROCESS
+		}
+		if cfg.ErrorControl == 0 {
+			cfg.ErrorControl = mgr.ErrorNormal
+		}
+		cfg.BinaryPathName = buildServiceBinaryPathName(execPath, serviceArgs...)
+		cfg.DisplayName = windowsServiceDisplayName
+		cfg.Description = windowsServiceDescription
+		cfg.StartType = mgr.StartAutomatic
+		// 清空账号与密码字段使 ChangeServiceConfig 保留服务原有登录凭据。
+		cfg.ServiceStartName = ""
+		cfg.Password = ""
+		if err := s.UpdateConfig(cfg); err != nil {
+			return false, cfgPath, stateDir, fmt.Errorf("更新已有 Windows 服务 %s 配置失败: %w", cmd.Name, err)
+		}
+	} else if !errors.Is(openErr, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+		return false, cfgPath, stateDir, fmt.Errorf("检查 Windows 服务 %s 失败: %w", cmd.Name, openErr)
+	} else {
+		s, err = m.CreateService(
+			cmd.Name,
+			execPath,
+			mgr.Config{
+				DisplayName: windowsServiceDisplayName,
+				Description: windowsServiceDescription,
+				StartType:   mgr.StartAutomatic,
+			},
+			serviceArgs...,
+		)
+		if err != nil {
+			return false, cfgPath, stateDir, fmt.Errorf("创建 Windows 服务 %s 失败: %w", cmd.Name, err)
+		}
+		defer s.Close()
+	}
 
 	recoveryActions := []mgr.RecoveryAction{
 		{Type: mgr.ServiceRestart, Delay: 2 * time.Second},
@@ -155,13 +241,18 @@ func installWindowsService(cmd serviceCommand) error {
 		{Type: mgr.ServiceRestart, Delay: 10 * time.Second},
 	}
 	if err := s.SetRecoveryActions(recoveryActions, 86400); err != nil {
-		return fmt.Errorf("配置服务 %s 失败自动恢复策略失败: %w", cmd.Name, err)
+		if !updated {
+			if delErr := s.Delete(); delErr != nil {
+				return false, cfgPath, stateDir, errors.Join(
+					fmt.Errorf("配置服务 %s 失败自动恢复策略失败: %w", cmd.Name, err),
+					fmt.Errorf("清理半成品服务 %s 失败: %w", cmd.Name, delErr),
+				)
+			}
+		}
+		return false, cfgPath, stateDir, fmt.Errorf("配置服务 %s 失败自动恢复策略失败: %w", cmd.Name, err)
 	}
 	_ = s.SetRecoveryActionsOnNonCrashFailures(true)
-
-	fmt.Printf("已安装 Windows 服务 %s (%s)\n  可执行文件: %s\n  配置文件: %s\n  状态目录: %s\n",
-		cmd.Name, windowsServiceDisplayName, execPath, cfgPath, stateDir)
-	return nil
+	return updated, cfgPath, stateDir, nil
 }
 
 func uninstallWindowsService(name string) error {
@@ -254,22 +345,49 @@ func stopWindowsServiceCmd(name string) error {
 	return nil
 }
 
+func queryWindowsServiceStatusReadOnly(name string) (svc.Status, error) {
+	hMgr, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
+	if err != nil {
+		return svc.Status{}, fmt.Errorf("连接 Windows 服务管理器失败: %w", err)
+	}
+	defer windows.CloseServiceHandle(hMgr)
+
+	namePtr, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return svc.Status{}, fmt.Errorf("无效的服务名 %q: %w", name, err)
+	}
+	hSvc, err := windows.OpenService(hMgr, namePtr, windows.SERVICE_QUERY_STATUS)
+	if err != nil {
+		return svc.Status{}, fmt.Errorf("打开 Windows 服务 %s 失败: %w", name, err)
+	}
+	defer windows.CloseServiceHandle(hSvc)
+
+	var raw windows.SERVICE_STATUS_PROCESS
+	var needed uint32
+	if err := windows.QueryServiceStatusEx(
+		hSvc,
+		windows.SC_STATUS_PROCESS_INFO,
+		(*byte)(unsafe.Pointer(&raw)),
+		uint32(unsafe.Sizeof(raw)),
+		&needed,
+	); err != nil {
+		return svc.Status{}, fmt.Errorf("查询服务 %s 状态失败: %w", name, err)
+	}
+	return svc.Status{
+		State:                   svc.State(raw.CurrentState),
+		Accepts:                 svc.Accepted(raw.ControlsAccepted),
+		CheckPoint:              raw.CheckPoint,
+		WaitHint:                raw.WaitHint,
+		ProcessId:               raw.ProcessId,
+		Win32ExitCode:           raw.Win32ExitCode,
+		ServiceSpecificExitCode: raw.ServiceSpecificExitCode,
+	}, nil
+}
+
 func statusWindowsServiceCmd(name string) error {
-	m, err := mgr.Connect()
+	status, err := queryWindowsServiceStatusReadOnly(name)
 	if err != nil {
-		return fmt.Errorf("连接 Windows 服务管理器失败: %w", err)
-	}
-	defer m.Disconnect()
-
-	s, err := m.OpenService(name)
-	if err != nil {
-		return fmt.Errorf("打开 Windows 服务 %s 失败: %w", name, err)
-	}
-	defer s.Close()
-
-	status, err := s.Query()
-	if err != nil {
-		return fmt.Errorf("查询服务 %s 状态失败: %w", name, err)
+		return err
 	}
 	if status.ProcessId != 0 {
 		fmt.Printf("%s: %s (PID %d)\n", name, formatServiceState(status.State), status.ProcessId)
@@ -335,11 +453,54 @@ func formatServiceState(state svc.State) string {
 	}
 }
 
-func spawnServiceRestartHelper(executable, serviceName string) error {
-	cmd := exec.Command(executable, "_restart-service", "-name", serviceName, "-exe", executable)
+func openUpdateRestartLog(logPath string) (*os.File, error) {
+	logPath = strings.TrimSpace(logPath)
+	if logPath == "" {
+		return nil, errors.New("empty helper log path")
+	}
+	dir := filepath.Dir(logPath)
+	_, statErr := os.Stat(dir)
+	dirCreated := os.IsNotExist(statErr)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	if dirCreated {
+		_ = winsec.RestrictDir(dir)
+	}
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	_ = winsec.RestrictFile(logPath)
+	return f, nil
+}
+
+func spawnServiceRestartHelper(executable, serviceName, logPath string, logger *slog.Logger) error {
+	return spawnDetachedCommandWithLog(
+		executable,
+		[]string{"_restart-service", "-name", serviceName, "-exe", executable},
+		logPath,
+		logger,
+	)
+}
+
+func spawnDetachedCommandWithLog(executable string, args []string, logPath string, logger *slog.Logger) error {
+	cmd := exec.Command(executable, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		CreationFlags: windows.CREATE_NEW_PROCESS_GROUP | windows.DETACHED_PROCESS,
 		HideWindow:    true,
+	}
+	if logPath != "" {
+		logFile, err := openUpdateRestartLog(logPath)
+		if err != nil {
+			if logger != nil {
+				logger.Warn("无法打开更新重启辅助日志文件，将继续启动辅助进程", "path", logPath, "error", err)
+			}
+		} else {
+			defer logFile.Close()
+			cmd.Stdout = logFile
+			cmd.Stderr = logFile
+		}
 	}
 	if err := cmd.Start(); err != nil {
 		return err
@@ -351,14 +512,19 @@ func spawnServiceRestartHelper(executable, serviceName string) error {
 }
 
 type clientService struct {
-	opts       clientOptions
-	executable string
-	execErr    error
+	opts         clientOptions
+	executable   string
+	execErr      error
+	runSessionFn func(ctx context.Context, cancel context.CancelFunc, opts clientOptions, executable string, execErr error, isService bool, serviceName string, readyCh chan<- struct{}) error
 }
 
 func (s *clientService) Execute(args []string, r <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
 	const cmdsAccepted = svc.AcceptStop | svc.AcceptShutdown
-	changes <- svc.Status{State: svc.StartPending}
+	changes <- svc.Status{
+		State:      svc.StartPending,
+		CheckPoint: 1,
+		WaitHint:   servicePendingWaitHintMS,
+	}
 
 	serviceName := updater.WindowsClientServiceName
 	if len(args) > 0 && strings.TrimSpace(args[0]) != "" {
@@ -368,10 +534,15 @@ func (s *clientService) Execute(args []string, r <-chan svc.ChangeRequest, chang
 	runCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	runFn := s.runSessionFn
+	if runFn == nil {
+		runFn = runClientSession
+	}
+
 	errCh := make(chan error, 1)
 	readyCh := make(chan struct{})
 	go func() {
-		errCh <- runClientSession(runCtx, cancel, s.opts, s.executable, s.execErr, true, serviceName, readyCh)
+		errCh <- runFn(runCtx, cancel, s.opts, s.executable, s.execErr, true, serviceName, readyCh)
 	}()
 
 	select {
@@ -387,7 +558,11 @@ func (s *clientService) Execute(args []string, r <-chan svc.ChangeRequest, chang
 	for {
 		select {
 		case err := <-errCh:
-			changes <- svc.Status{State: svc.StopPending}
+			changes <- svc.Status{
+				State:      svc.StopPending,
+				CheckPoint: 1,
+				WaitHint:   servicePendingWaitHintMS,
+			}
 			if err != nil {
 				return false, 1
 			}
@@ -397,13 +572,31 @@ func (s *clientService) Execute(args []string, r <-chan svc.ChangeRequest, chang
 			case svc.Interrogate:
 				changes <- c.CurrentStatus
 			case svc.Stop, svc.Shutdown:
-				changes <- svc.Status{State: svc.StopPending}
-				cancel()
-				err := <-errCh
-				if err != nil {
-					return false, 1
+				checkPoint := uint32(1)
+				changes <- svc.Status{
+					State:      svc.StopPending,
+					CheckPoint: checkPoint,
+					WaitHint:   servicePendingWaitHintMS,
 				}
-				return false, 0
+				cancel()
+				ticker := time.NewTicker(serviceStopCheckPointInterval)
+				defer ticker.Stop()
+				for {
+					select {
+					case err := <-errCh:
+						if err != nil {
+							return false, 1
+						}
+						return false, 0
+					case <-ticker.C:
+						checkPoint++
+						changes <- svc.Status{
+							State:      svc.StopPending,
+							CheckPoint: checkPoint,
+							WaitHint:   servicePendingWaitHintMS,
+						}
+					}
+				}
 			}
 		}
 	}

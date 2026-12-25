@@ -57,6 +57,15 @@ func TestCompareVersions(t *testing.T) {
 	}
 }
 
+func TestVersionProbeTimeoutForOS(t *testing.T) {
+	if got := versionProbeTimeoutForOS("windows"); got < 10*time.Second {
+		t.Fatalf("windows version probe timeout = %v, want >= 10s", got)
+	}
+	if got := versionProbeTimeoutForOS("linux"); got != 5*time.Second {
+		t.Fatalf("linux version probe timeout = %v, want 5s", got)
+	}
+}
+
 func TestDownloadAssetToFileFallback(t *testing.T) {
 	t.Run("header error fallback", func(t *testing.T) {
 		// 1. Direct server fails with 500 error

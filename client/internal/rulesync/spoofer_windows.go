@@ -28,12 +28,15 @@ type windowsSourceDialer interface {
 }
 
 type platformSource struct {
-	mu          sync.Mutex
-	dialer      windowsSourceDialer
-	retryAt     time.Time
-	lastErr     error
-	degradedErr error
-	closed      bool
+	mu           sync.Mutex
+	dialer       windowsSourceDialer
+	initializing bool
+	initDone     chan struct{}
+	closedCh     chan struct{}
+	retryAt      time.Time
+	lastErr      error
+	degradedErr  error
+	closed       bool
 
 	notElevatedOnce sync.Once
 	degradedOnce    sync.Once
@@ -73,44 +76,122 @@ func (p *platformSource) createDialer(stateDir string, logger *slog.Logger) (win
 	return d, nil
 }
 
-func (p *platformSource) get(stateDir string, logger *slog.Logger) (windowsSourceDialer, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	if p.closed {
-		return nil, net.ErrClosed
-	}
-	if p.degradedErr != nil {
-		return nil, p.degradedErr
-	}
-	if p.dialer != nil {
-		select {
-		case <-p.dialer.Done():
-			p.dialer = nil
-		default:
-			return p.dialer, nil
+func (p *platformSource) closedChannelLocked() <-chan struct{} {
+	if p.closedCh == nil {
+		p.closedCh = make(chan struct{})
+		if p.closed {
+			close(p.closedCh)
 		}
 	}
+	return p.closedCh
+}
 
-	now := p.now()
-	if now.Before(p.retryAt) {
-		return nil, p.lastErr
+func (p *platformSource) get(stateDir string, logger *slog.Logger) (windowsSourceDialer, error) {
+	return p.getContext(context.Background(), stateDir, logger)
+}
+
+func (p *platformSource) getContext(ctx context.Context, stateDir string, logger *slog.Logger) (windowsSourceDialer, error) {
+	for {
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return nil, net.ErrClosed
+		}
+		if p.degradedErr != nil {
+			err := p.degradedErr
+			p.mu.Unlock()
+			return nil, err
+		}
+		if p.dialer != nil {
+			select {
+			case <-p.dialer.Done():
+				p.dialer = nil
+			default:
+				d := p.dialer
+				p.mu.Unlock()
+				return d, nil
+			}
+		}
+		if p.initializing {
+			waitCh := p.initDone
+			closedCh := p.closedChannelLocked()
+			p.mu.Unlock()
+			if ctx != nil {
+				select {
+				case <-waitCh:
+				case <-closedCh:
+					return nil, net.ErrClosed
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			} else {
+				select {
+				case <-waitCh:
+				case <-closedCh:
+					return nil, net.ErrClosed
+				}
+			}
+			continue
+		}
+
+		now := p.now()
+		if now.Before(p.retryAt) {
+			err := p.lastErr
+			p.mu.Unlock()
+			return nil, err
+		}
+
+		initDone := make(chan struct{})
+		p.initializing = true
+		p.initDone = initDone
+		p.mu.Unlock()
+
+		d, err := p.runInit(initDone, stateDir, logger)
+		return d, err
 	}
+}
+
+func (p *platformSource) runInit(initDone chan struct{}, stateDir string, logger *slog.Logger) (windowsSourceDialer, error) {
+	finished := false
+	defer func() {
+		if !finished {
+			p.mu.Lock()
+			p.initializing = false
+			p.initDone = nil
+			close(initDone)
+			p.mu.Unlock()
+		}
+	}()
 
 	d, err := p.createDialer(stateDir, logger)
+
+	p.mu.Lock()
+	finished = true
+	p.initializing = false
+	p.initDone = nil
+	close(initDone)
+
 	if err != nil {
 		if errors.Is(err, windowssource.ErrNotElevated) || errors.Is(err, windowssource.ErrUnsupported) {
 			p.degradedErr = err
-			return nil, err
+		} else {
+			p.lastErr = err
+			p.retryAt = p.now().Add(windowsSourceRetryInterval)
 		}
-		p.lastErr = err
-		p.retryAt = now.Add(windowsSourceRetryInterval)
+		p.mu.Unlock()
 		return nil, err
+	}
+
+	if p.closed {
+		p.mu.Unlock()
+		_ = d.Close()
+		return nil, net.ErrClosed
 	}
 
 	p.dialer = d
 	p.lastErr = nil
 	p.retryAt = time.Time{}
+	p.mu.Unlock()
 	return d, nil
 }
 
@@ -137,10 +218,18 @@ func (p *platformSource) shouldLogIneligible(ruleID uint32) bool {
 }
 
 // Close 并发安全地关闭已懒加载初始化的 Windows 源 IP 拨号器并清理 Wintun / 防火墙资源。
+// 若初始化正在进行中，Close 会立即标记 closed 并返回，不会持锁阻塞；待初始化完成后会立刻关闭新建拨号器。
 func (r *Reconciler) Close() error {
 	p := &r.source
 	p.mu.Lock()
+	wasClosed := p.closed
 	p.closed = true
+	if !wasClosed {
+		if p.closedCh == nil {
+			p.closedCh = make(chan struct{})
+		}
+		close(p.closedCh)
+	}
 	dialer := p.dialer
 	p.dialer = nil
 	p.mu.Unlock()
@@ -155,7 +244,7 @@ func (r *Reconciler) dialPreservingSource(ctx context.Context, rule protocol.Rul
 	visitor = visitor.Unmap()
 	backend, err := netip.ParseAddr(rule.LocalIP)
 	backend = backend.Unmap()
-	if !valid || !visitor.Is4() || !visitor.IsGlobalUnicast() || err != nil || !isLocalIPv4(backend) {
+	if !valid || !visitor.Is4() || !visitor.IsGlobalUnicast() || err != nil || !windowssource.IsLocalTargetIPv4(backend, netip.Addr{}) {
 		if r.Logger != nil {
 			r.Logger.Debug("Windows 透明源 IP 保留仅支持 IPv4 公网访问者与本机 IPv4 后端，已回退普通转发",
 				"rule", rule.Name, "visitor", visitor, "backend", rule.LocalIP)
@@ -173,9 +262,9 @@ func (r *Reconciler) dialPreservingSource(ctx context.Context, rule protocol.Rul
 		return nil, nil
 	}
 
-	d, err := r.source.get(r.StateDir, r.Logger)
+	d, err := r.source.getContext(ctx, r.StateDir, r.Logger)
 	if err != nil {
-		if errors.Is(err, net.ErrClosed) {
+		if errors.Is(err, net.ErrClosed) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, err
 		}
 		if errors.Is(err, windowssource.ErrNotElevated) || errors.Is(err, windowssource.ErrUnsupported) {
@@ -200,7 +289,7 @@ func (r *Reconciler) dialPreservingSource(ctx context.Context, rule protocol.Rul
 	if err != nil {
 		if errors.Is(err, windowssource.ErrTargetNotEligible) {
 			if r.source.shouldLogIneligible(uint32(rule.ID)) && r.Logger != nil {
-				r.Logger.Warn("目标后端不支持 Windows 透明源 IP 保留（需监听 0.0.0.0 或 Wintun 地址，不能仅绑定 127.0.0.1；也可改用 Proxy Protocol），已回退普通转发",
+				r.Logger.Warn("目标后端不支持 Windows 透明源 IP 保留（需监听 0.0.0.0 / :: 或 Wintun 地址，不能仅绑定 127.0.0.1；也可改用 Proxy Protocol），已回退普通转发",
 					"rule", rule.Name, "rule_id", rule.ID, "target", net.JoinHostPort(rule.LocalIP, fmt.Sprint(rule.LocalPort)), "error", err)
 			}
 			return nil, nil
@@ -227,37 +316,4 @@ func (r *Reconciler) dialSpoofedUDP(_ context.Context, rule protocol.Rule, _ pro
 		}
 	})
 	return nil, nil
-}
-
-func isLocalIPv4(addr netip.Addr) bool {
-	addr = addr.Unmap()
-	if !addr.Is4() {
-		return false
-	}
-	if addr.IsLoopback() || addr.IsUnspecified() {
-		return true
-	}
-	if adapterIP, err := netip.ParseAddr(windowssource.DefaultAdapterIP); err == nil && addr == adapterIP {
-		return true
-	}
-	addrs, err := net.InterfaceAddrs()
-	if err != nil {
-		return false
-	}
-	for _, a := range addrs {
-		var ip net.IP
-		switch v := a.(type) {
-		case *net.IPNet:
-			ip = v.IP
-		case *net.IPAddr:
-			ip = v.IP
-		}
-		if ip == nil {
-			continue
-		}
-		if local, ok := netip.AddrFromSlice(ip); ok && local.Unmap() == addr {
-			return true
-		}
-	}
-	return false
 }

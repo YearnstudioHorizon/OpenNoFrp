@@ -73,28 +73,52 @@ func TestExampleTOMLValidAndLoadable(t *testing.T) {
 
 func TestPlatformDefaultPaths(t *testing.T) {
 	if runtime.GOOS == "windows" {
+		// 1. Primary env vars: ProgramData and ProgramW6432.
 		t.Setenv("ProgramData", `D:\CustomProgramData`)
+		t.Setenv("ALLUSERSPROFILE", `D:\FallbackAllUsers`)
+		t.Setenv("ProgramW6432", `D:\CustomProgramW6432`)
 		t.Setenv("ProgramFiles", `D:\CustomProgramFiles`)
+		t.Setenv("SystemDrive", `E:`)
 		if got, want := DefaultConfigPath(), `D:\CustomProgramData\OpenNoFrp\server\server.toml`; got != want {
 			t.Fatalf("DefaultConfigPath() = %q, want %q", got, want)
 		}
 		if got, want := DefaultDataDir(), `D:\CustomProgramData\OpenNoFrp\server`; got != want {
 			t.Fatalf("DefaultDataDir() = %q, want %q", got, want)
 		}
-		if got, want := DefaultClientBinDir(), `D:\CustomProgramFiles\OpenNoFrp\server\client-bins`; got != want {
+		if got, want := DefaultClientBinDir(), `D:\CustomProgramW6432\OpenNoFrp\server\client-bins`; got != want {
 			t.Fatalf("DefaultClientBinDir() = %q, want %q", got, want)
 		}
 		if got, want := DefaultDBPath(), `D:\CustomProgramData\OpenNoFrp\server\opennofrp.db`; got != want {
 			t.Fatalf("DefaultDBPath() = %q, want %q", got, want)
 		}
 
+		// 2. Second tier fallback: ALLUSERSPROFILE and ProgramFiles.
 		t.Setenv("ProgramData", "")
+		t.Setenv("ProgramW6432", "")
+		if got, want := DefaultConfigPath(), `D:\FallbackAllUsers\OpenNoFrp\server\server.toml`; got != want {
+			t.Fatalf("ALLUSERSPROFILE fallback DefaultConfigPath() = %q, want %q", got, want)
+		}
+		if got, want := DefaultClientBinDir(), `D:\CustomProgramFiles\OpenNoFrp\server\client-bins`; got != want {
+			t.Fatalf("ProgramFiles fallback DefaultClientBinDir() = %q, want %q", got, want)
+		}
+
+		// 3. Third tier fallback: SystemDrive.
+		t.Setenv("ALLUSERSPROFILE", "")
 		t.Setenv("ProgramFiles", "")
+		if got, want := DefaultConfigPath(), `E:\ProgramData\OpenNoFrp\server\server.toml`; got != want {
+			t.Fatalf("SystemDrive fallback DefaultConfigPath() = %q, want %q", got, want)
+		}
+		if got, want := DefaultClientBinDir(), `E:\Program Files\OpenNoFrp\server\client-bins`; got != want {
+			t.Fatalf("SystemDrive fallback DefaultClientBinDir() = %q, want %q", got, want)
+		}
+
+		// 4. Final hardcoded C:\ fallback when all env vars are unset.
+		t.Setenv("SystemDrive", "")
 		if got, want := DefaultConfigPath(), `C:\ProgramData\OpenNoFrp\server\server.toml`; got != want {
-			t.Fatalf("fallback DefaultConfigPath() = %q, want %q", got, want)
+			t.Fatalf("default C: fallback DefaultConfigPath() = %q, want %q", got, want)
 		}
 		if got, want := DefaultClientBinDir(), `C:\Program Files\OpenNoFrp\server\client-bins`; got != want {
-			t.Fatalf("fallback DefaultClientBinDir() = %q, want %q", got, want)
+			t.Fatalf("default C: fallback DefaultClientBinDir() = %q, want %q", got, want)
 		}
 		return
 	}

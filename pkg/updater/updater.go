@@ -274,11 +274,8 @@ func selfUpdate(ctx context.Context, componentName string, installed func(string
 		return fmt.Errorf("修改权限失败: %w", err)
 	}
 
-	probeCtx, cancelProbe := context.WithTimeout(ctx, 5*time.Second)
-	defer cancelProbe()
-	out, err := exec.CommandContext(probeCtx, tmpFile.Name(), "version").Output()
-	if err != nil || !strings.HasPrefix(string(out), componentName+" "+latestTag+" (") {
-		return fmt.Errorf("verified binary failed executable version check")
+	if err := probeVersion(ctx, tmpFile.Name(), componentName, latestTag); err != nil {
+		return err
 	}
 	if err := installExecutable(tmpFile.Name(), execPath); err != nil {
 		return err
@@ -287,6 +284,23 @@ func selfUpdate(ctx context.Context, componentName string, installed func(string
 	fmt.Printf("[OpenNoFrp] 恭喜！已成功将 %s 更新至 %s\n", componentName, latestTag)
 	installed(latestTag)
 
+	return nil
+}
+
+func versionProbeTimeoutForOS(goos string) time.Duration {
+	if goos == "windows" {
+		return 10 * time.Second
+	}
+	return 5 * time.Second
+}
+
+func probeVersion(ctx context.Context, binaryPath, componentName, expectedTag string) error {
+	probeCtx, cancelProbe := context.WithTimeout(ctx, versionProbeTimeoutForOS(runtime.GOOS))
+	defer cancelProbe()
+	out, err := exec.CommandContext(probeCtx, binaryPath, "version").Output()
+	if err != nil || !strings.HasPrefix(string(out), componentName+" "+expectedTag+" (") {
+		return fmt.Errorf("verified binary failed executable version check")
+	}
 	return nil
 }
 

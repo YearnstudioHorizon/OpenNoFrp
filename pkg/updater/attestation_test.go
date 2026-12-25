@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -120,5 +121,62 @@ func TestSignedAssetMetadataAndContents(t *testing.T) {
 		if _, err := readAssetDigest(strings.NewReader(manifest), name); err == nil {
 			t.Fatal("ambiguous or missing platform entry accepted")
 		}
+	}
+}
+
+func TestCreateSecureTempDirPreferenceAndFallback(t *testing.T) {
+	root := t.TempDir()
+	preferred := filepath.Join(root, "exec-dir")
+	fallback := filepath.Join(root, "fallback-dir")
+	if err := os.MkdirAll(preferred, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(fallback, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Uses the first writable candidate.
+	dir, err := createSecureTempDir([]string{preferred, fallback}, "opennofrp-attestation-*")
+	if err != nil {
+		t.Fatalf("createSecureTempDir failed: %v", err)
+	}
+	defer os.RemoveAll(dir)
+	if filepath.Dir(dir) != preferred {
+		t.Fatalf("expected dir under %q, got %q", preferred, dir)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o700 {
+			t.Fatalf("secure temp dir perm = %#o, want 0700", perm)
+		}
+	}
+
+	// 2. Falls back cleanly when the primary candidate is unusable (e.g. a regular file).
+	notADir := filepath.Join(root, "not-a-dir")
+	if err := os.WriteFile(notADir, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir2, err := createSecureTempDir([]string{notADir, fallback}, "opennofrp-attestation-*")
+	if err != nil {
+		t.Fatalf("createSecureTempDir fallback failed: %v", err)
+	}
+	defer os.RemoveAll(dir2)
+	if filepath.Dir(dir2) != fallback {
+		t.Fatalf("expected fallback dir under %q, got %q", fallback, dir2)
+	}
+
+	// 3. Respects OPENNOFRP_UPDATER_TMPDIR override.
+	envDir := filepath.Join(root, "env-override")
+	t.Setenv("OPENNOFRP_UPDATER_TMPDIR", envDir)
+	dir3, err := createSecureAttestationTempDir()
+	if err != nil {
+		t.Fatalf("createSecureAttestationTempDir failed: %v", err)
+	}
+	defer os.RemoveAll(dir3)
+	if filepath.Dir(dir3) != envDir {
+		t.Fatalf("expected env override dir under %q, got %q", envDir, dir3)
 	}
 }

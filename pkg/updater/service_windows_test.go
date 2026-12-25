@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
 )
@@ -25,6 +26,7 @@ type fakeWindowsService struct {
 	state        svc.State
 	pid          uint32
 	config       mgr.Config
+	configErr    error
 	stopCalls    int
 	startCalls   int
 	onControl    func(s *fakeWindowsService, c svc.Cmd) (svc.Status, error)
@@ -74,6 +76,9 @@ func (f *fakeWindowsService) Start(args ...string) error {
 func (f *fakeWindowsService) Config() (mgr.Config, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.configErr != nil {
+		return mgr.Config{}, f.configErr
+	}
 	return f.config, nil
 }
 
@@ -86,12 +91,14 @@ func withFastWindowsServiceTimings(t *testing.T) {
 	oldPoll := windowsServicePollInterval
 	oldChecks := windowsServiceHealthChecks
 	oldTick := windowsServiceHealthTick
+	oldRestoreWait := windowsServiceRestoreRetryWait
 
 	windowsServiceStopTimeout = 2 * time.Second
 	windowsServiceStartTimeout = 2 * time.Second
 	windowsServicePollInterval = 5 * time.Millisecond
 	windowsServiceHealthChecks = 12
 	windowsServiceHealthTick = 5 * time.Millisecond
+	windowsServiceRestoreRetryWait = 5 * time.Millisecond
 
 	t.Cleanup(func() {
 		windowsServiceStopTimeout = oldStop
@@ -99,6 +106,7 @@ func withFastWindowsServiceTimings(t *testing.T) {
 		windowsServicePollInterval = oldPoll
 		windowsServiceHealthChecks = oldChecks
 		windowsServiceHealthTick = oldTick
+		windowsServiceRestoreRetryWait = oldRestoreWait
 	})
 }
 
@@ -302,6 +310,170 @@ func TestRestartWindowsServiceHandleRollbackOnStartError(t *testing.T) {
 	if readErr != nil || string(got) != "MZ-good-prev" {
 		t.Fatalf("expected restored previous binary, got %q err=%v", got, readErr)
 	}
+}
+
+func TestStartWindowsServiceAlreadyRunningRace(t *testing.T) {
+	withFastWindowsServiceTimings(t)
+	dir := t.TempDir()
+	execPath := filepath.Join(dir, "opennofrp-client.exe")
+	if err := os.WriteFile(execPath, []byte("MZ-new"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(execPath+".bak", []byte("MZ-old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	fake := &fakeWindowsService{
+		state: svc.Running,
+		pid:   100,
+		onStart: func(s *fakeWindowsService, _ int) error {
+			// Simulate SCM 2-second auto-recovery having already started the service.
+			s.state = svc.Running
+			s.pid = 456
+			return windows.ERROR_SERVICE_ALREADY_RUNNING
+		},
+	}
+
+	if err := restartWindowsServiceHandle(context.Background(), fake, WindowsClientServiceName, execPath); err != nil {
+		t.Fatalf("expected ERROR_SERVICE_ALREADY_RUNNING race to succeed by querying PID, got: %v", err)
+	}
+	if fake.startCalls != 1 {
+		t.Fatalf("expected 1 start call, got %d", fake.startCalls)
+	}
+	got, err := os.ReadFile(execPath)
+	if err != nil || string(got) != "MZ-new" {
+		t.Fatalf("expected new executable to remain active, got %q err=%v", got, err)
+	}
+}
+
+func TestRestartWindowsServiceHandleRollbackStopsSCMAutoRestartAndRetriesRestore(t *testing.T) {
+	withFastWindowsServiceTimings(t)
+	dir := t.TempDir()
+	execPath := filepath.Join(dir, "opennofrp-client.exe")
+	if err := os.WriteFile(execPath, []byte("MZ-new-crash"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(execPath+".bak", []byte("MZ-old-good"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate transient restore lock twice before succeeding on 3rd attempt.
+	oldRestoreFn := windowsServiceRestoreFn
+	restoreAttempts := 0
+	windowsServiceRestoreFn = func(path string) error {
+		restoreAttempts++
+		if restoreAttempts < 3 {
+			return windows.ERROR_SHARING_VIOLATION
+		}
+		return RestorePrevious(path)
+	}
+	t.Cleanup(func() { windowsServiceRestoreFn = oldRestoreFn })
+
+	autoRestartInjected := false
+	fake := &fakeWindowsService{
+		state: svc.Running,
+		pid:   100,
+		onStart: func(s *fakeWindowsService, call int) error {
+			if call == 1 {
+				// First start fails; leave state Stopped initially.
+				s.state = svc.Stopped
+				s.pid = 0
+				return errors.New("start failed")
+			}
+			s.state = svc.Running
+			s.pid = 500
+			return nil
+		},
+		onQuery: func(s *fakeWindowsService, _ int) (svc.Status, error) {
+			// During rollback stop confirmation, simulate SCM 2s auto-restart popping the service back up once.
+			if s.startCalls == 1 && !autoRestartInjected && s.state == svc.Stopped {
+				autoRestartInjected = true
+				s.state = svc.Running
+				s.pid = 777
+			}
+			return svc.Status{State: s.state, ProcessId: s.pid}, nil
+		},
+	}
+
+	err := restartWindowsServiceHandle(context.Background(), fake, WindowsClientServiceName, execPath)
+	if err == nil || !strings.Contains(err.Error(), "previous executable restored") {
+		t.Fatalf("expected rollback error message, got: %v", err)
+	}
+	if fake.stopCalls < 2 {
+		t.Fatalf("expected rollback to stop the SCM auto-restarted service (stopCalls >= 2), got %d", fake.stopCalls)
+	}
+	if restoreAttempts != 3 {
+		t.Fatalf("expected 3 restore attempts with retry, got %d", restoreAttempts)
+	}
+	got, readErr := os.ReadFile(execPath)
+	if readErr != nil || string(got) != "MZ-old-good" {
+		t.Fatalf("expected restored old binary, got %q err=%v", got, readErr)
+	}
+}
+
+func TestIsManagedWindowsServiceHandleRunningConfigErrors(t *testing.T) {
+	execPath := `D:\OpenNoFrp\opennofrp-client.exe`
+
+	t.Run("non-access config error is returned and does not claim managed", func(t *testing.T) {
+		fake := &fakeWindowsService{
+			state:     svc.Running,
+			pid:       123,
+			configErr: errors.New("rpc server unavailable"),
+		}
+		managed, err := isManagedWindowsServiceHandleRunning(fake, execPath)
+		if err == nil {
+			t.Fatal("expected error when s.Config() fails with non-access/non-notfound error")
+		}
+		if managed {
+			t.Fatal("expected managed=false when s.Config() fails")
+		}
+	})
+
+	t.Run("access denied or missing service returns unmanaged without error", func(t *testing.T) {
+		for _, cfgErr := range []error{windows.ERROR_ACCESS_DENIED, windows.ERROR_SERVICE_DOES_NOT_EXIST} {
+			fake := &fakeWindowsService{
+				state:     svc.Running,
+				pid:       123,
+				configErr: cfgErr,
+			}
+			managed, err := isManagedWindowsServiceHandleRunning(fake, execPath)
+			if err != nil {
+				t.Fatalf("expected nil error for %v, got %v", cfgErr, err)
+			}
+			if managed {
+				t.Fatalf("expected managed=false for %v", cfgErr)
+			}
+		}
+	})
+
+	t.Run("empty or mismatched binary path refuses to claim managed", func(t *testing.T) {
+		for _, binPath := range []string{"", `"D:\Other\other.exe" -c foo.toml`} {
+			fake := &fakeWindowsService{
+				state:  svc.Running,
+				pid:    123,
+				config: mgr.Config{BinaryPathName: binPath},
+			}
+			managed, err := isManagedWindowsServiceHandleRunning(fake, execPath)
+			if err != nil {
+				t.Fatalf("unexpected error for %q: %v", binPath, err)
+			}
+			if managed {
+				t.Fatalf("expected managed=false for %q", binPath)
+			}
+		}
+	})
+
+	t.Run("matching binary path and running state returns managed", func(t *testing.T) {
+		fake := &fakeWindowsService{
+			state:  svc.Running,
+			pid:    123,
+			config: mgr.Config{BinaryPathName: `"` + execPath + `" -c "D:\OpenNoFrp\client.toml"`},
+		}
+		managed, err := isManagedWindowsServiceHandleRunning(fake, execPath)
+		if err != nil || !managed {
+			t.Fatalf("expected managed=true, err=nil; got managed=%v err=%v", managed, err)
+		}
+	})
 }
 
 func TestReleasePowerShellScriptASTAndContract(t *testing.T) {

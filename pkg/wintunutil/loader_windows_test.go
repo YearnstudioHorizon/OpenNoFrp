@@ -165,4 +165,69 @@ func TestDriverPathLegacyFallback(t *testing.T) {
 	if strings.Contains(p, "drivers") {
 		t.Fatalf("legacy DriverPath should point next to executable, got %q", p)
 	}
+	if !filepath.IsAbs(p) {
+		t.Fatalf("legacy DriverPath should be absolute, got %q", p)
+	}
+}
+
+func TestEnsureLoadedRelativeStateDirAndACL(t *testing.T) {
+	root := t.TempDir()
+	unloadDriverForTest(t)
+
+	workDir := filepath.Join(root, "workdir")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatalf("mkdir workdir: %v", err)
+	}
+	t.Chdir(workDir)
+
+	relStateDir := `..\relative-state`
+	wantSubdir := fmt.Sprintf("wintun-%s-%s-%s", WintunVersion, runtime.GOARCH, embeddedHash8())
+	wantPath, err := filepath.Abs(filepath.Join(root, "relative-state", "drivers", wantSubdir, "wintun.dll"))
+	if err != nil {
+		t.Fatalf("filepath.Abs: %v", err)
+	}
+
+	gotDriverPath, err := DriverPath(relStateDir)
+	if err != nil {
+		t.Fatalf("DriverPath(%q) failed: %v", relStateDir, err)
+	}
+	if !filepath.IsAbs(gotDriverPath) {
+		t.Fatalf("DriverPath(%q) = %q, want absolute path", relStateDir, gotDriverPath)
+	}
+	if gotDriverPath != wantPath {
+		t.Fatalf("DriverPath(%q) = %q, want %q", relStateDir, gotDriverPath, wantPath)
+	}
+
+	loaded, err := EnsureLoaded(relStateDir)
+	if err != nil {
+		t.Fatalf("EnsureLoaded(%q) failed: %v", relStateDir, err)
+	}
+	if !filepath.IsAbs(loaded) || loaded != wantPath {
+		t.Fatalf("EnsureLoaded(%q) = %q, want %q", relStateDir, loaded, wantPath)
+	}
+
+	// Verify isolated driver directory and extracted DLL both received protected DACLs.
+	for _, p := range []string{filepath.Dir(loaded), loaded} {
+		sd, err := windows.GetNamedSecurityInfo(p, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+		if err != nil {
+			t.Fatalf("GetNamedSecurityInfo(%q) failed: %v", p, err)
+		}
+		ctrl, _, err := sd.Control()
+		if err != nil {
+			t.Fatalf("sd.Control(%q) failed: %v", p, err)
+		}
+		if ctrl&windows.SE_DACL_PROTECTED == 0 {
+			t.Fatalf("expected protected DACL on %q, got control=%#x sddl=%s", p, ctrl, sd.String())
+		}
+	}
+
+	// Subsequent EnsureLoaded call with another stateDir must return the cached loadedPath.
+	otherStateDir := filepath.Join(root, "other-state")
+	reused, err := EnsureLoaded(otherStateDir)
+	if err != nil {
+		t.Fatalf("EnsureLoaded(%q) while already loaded failed: %v", otherStateDir, err)
+	}
+	if reused != loaded {
+		t.Fatalf("EnsureLoaded cached path = %q, want %q", reused, loaded)
+	}
 }

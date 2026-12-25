@@ -89,6 +89,169 @@ func TestGetExtendedTcpTableListenerDetection(t *testing.T) {
 	if ok {
 		t.Fatalf("expected closed port %d to return false", closedPort)
 	}
+
+	// Go's net.Listen("tcp", ":0") binds dual-stack [::]:port on Windows and
+	// must be detected as eligible for IPv4 traffic routed to adapterIP:port.
+	dualStackLn, err := net.Listen("tcp", ":0")
+	if err != nil {
+		t.Fatalf("listen :0 (dual-stack): %v", err)
+	}
+	defer dualStackLn.Close()
+	dualStackPort := uint16(dualStackLn.Addr().(*net.TCPAddr).Port)
+
+	ok, err = HasWildcardOrAddrTCPListener(dualStackPort, adapterIP)
+	if err != nil {
+		t.Fatalf("HasWildcardOrAddrTCPListener(dualStack=%d): %v", dualStackPort, err)
+	}
+	if !ok {
+		t.Fatalf("expected dual-stack listener on %s (port %d) to return true", dualStackLn.Addr(), dualStackPort)
+	}
+
+	// IPv6 loopback-only [::1]:port must NOT be detected as wildcard/adapter listener.
+	loopback6Ln, err := net.Listen("tcp6", "[::1]:0")
+	if err == nil {
+		defer loopback6Ln.Close()
+		loopback6Port := uint16(loopback6Ln.Addr().(*net.TCPAddr).Port)
+		ok, err = HasWildcardOrAddrTCPListener(loopback6Port, adapterIP)
+		if err != nil {
+			t.Fatalf("HasWildcardOrAddrTCPListener(loopback6=%d): %v", loopback6Port, err)
+		}
+		if ok {
+			t.Fatalf("expected IPv6 loopback listener on [::1]:%d to return false", loopback6Port)
+		}
+	}
+}
+
+func TestParseIPv6TCPListenerTableAndMatching(t *testing.T) {
+	const rowSize = int(unsafe.Sizeof(mibTCP6RowOwnerPID{}))
+	if rowSize != 56 {
+		t.Fatalf("sizeof(mibTCP6RowOwnerPID) = %d, want 56", rowSize)
+	}
+
+	encodePort := func(port uint16) uint32 {
+		return uint32(port>>8) | uint32(port&0xff)<<8
+	}
+	makeRow := func(addr netip.Addr, port uint16, state uint32) []byte {
+		row := make([]byte, rowSize)
+		b := addr.As16()
+		copy(row[0:16], b[:])
+		binary.LittleEndian.PutUint32(row[20:24], encodePort(port))
+		binary.LittleEndian.PutUint32(row[48:52], state)
+		binary.LittleEndian.PutUint32(row[52:56], 1234)
+		return row
+	}
+
+	adapterIP := netip.MustParseAddr(DefaultAdapterIP)
+	rows := [][]byte{
+		makeRow(netip.MustParseAddr("::"), 8080, mibTCPStateListen),
+		makeRow(netip.MustParseAddr("::ffff:0.0.0.0"), 8081, mibTCPStateListen),
+		makeRow(netip.MustParseAddr("::ffff:"+DefaultAdapterIP), 8082, mibTCPStateListen),
+		makeRow(netip.MustParseAddr("::1"), 8083, mibTCPStateListen),
+		makeRow(netip.MustParseAddr("::ffff:127.0.0.1"), 8084, mibTCPStateListen),
+		makeRow(netip.MustParseAddr("::"), 8085, 5), // non-LISTEN state must be ignored
+	}
+	buf := make([]byte, 4+len(rows)*rowSize)
+	binary.LittleEndian.PutUint32(buf[:4], uint32(len(rows)))
+	for i, r := range rows {
+		copy(buf[4+i*rowSize:], r)
+	}
+
+	listeners, err := parseIPv6TCPListenerTable(buf)
+	if err != nil {
+		t.Fatalf("parseIPv6TCPListenerTable failed: %v", err)
+	}
+	if len(listeners) != 5 {
+		t.Fatalf("parsed %d listening entries, want 5", len(listeners))
+	}
+
+	cases := []struct {
+		port uint16
+		want bool
+	}{
+		{8080, true},  // [::]:8080
+		{8081, true},  // [::ffff:0.0.0.0]:8081
+		{8082, true},  // [::ffff:10.204.0.2]:8082
+		{8083, false}, // [::1]:8083
+		{8084, false}, // [::ffff:127.0.0.1]:8084
+		{8085, false}, // non-LISTEN ignored
+	}
+	for _, tc := range cases {
+		if got := matchesWildcardOrAddr(listeners, tc.port, adapterIP); got != tc.want {
+			t.Errorf("matchesWildcardOrAddr(port=%d) = %v, want %v", tc.port, got, tc.want)
+		}
+	}
+
+	// Verify matchesWildcardOrAddr handles un-unmapped IPv4-mapped addresses directly.
+	rawMapped := []tcpListenerEntry{
+		{addr: netip.MustParseAddr("::ffff:0.0.0.0"), port: 9000},
+		{addr: netip.MustParseAddr("::ffff:" + DefaultAdapterIP), port: 9001},
+		{addr: netip.MustParseAddr("::ffff:127.0.0.1"), port: 9002},
+	}
+	if !matchesWildcardOrAddr(rawMapped, 9000, adapterIP) {
+		t.Fatal("expected raw ::ffff:0.0.0.0 to match")
+	}
+	if !matchesWildcardOrAddr(rawMapped, 9001, adapterIP) {
+		t.Fatal("expected raw ::ffff:<adapterIP> to match")
+	}
+	if matchesWildcardOrAddr(rawMapped, 9002, adapterIP) {
+		t.Fatal("expected raw ::ffff:127.0.0.1 not to match adapterIP")
+	}
+
+	if _, err := parseIPv6TCPListenerTable(buf[:3]); err == nil {
+		t.Fatal("expected error for truncated IPv6 table header")
+	}
+	if _, err := parseIPv6TCPListenerTable(buf[:len(buf)-1]); err == nil {
+		t.Fatal("expected error for truncated IPv6 table rows")
+	}
+}
+
+func TestCleanupAdapterOnErrRespectsFirewallRuleOwnership(t *testing.T) {
+	var removed, closed atomic.Int32
+	cleanupAdapterOnErr(
+		false,
+		func() error { removed.Add(1); return nil },
+		func() error { closed.Add(1); return nil },
+	)
+	if removed.Load() != 0 {
+		t.Fatalf("removeRule called %d times when firewallRuleOwned=false, want 0", removed.Load())
+	}
+	if closed.Load() != 1 {
+		t.Fatalf("closeDevice called %d times, want 1", closed.Load())
+	}
+
+	cleanupAdapterOnErr(
+		true,
+		func() error { removed.Add(1); return nil },
+		func() error { closed.Add(1); return nil },
+	)
+	if removed.Load() != 1 {
+		t.Fatalf("removeRule called %d times when firewallRuleOwned=true, want 1", removed.Load())
+	}
+	if closed.Load() != 2 {
+		t.Fatalf("closeDevice called %d times, want 2", closed.Load())
+	}
+}
+
+func TestIsLocalTargetIPv4(t *testing.T) {
+	adapterIP := netip.MustParseAddr(DefaultAdapterIP)
+	if !IsLocalTargetIPv4(netip.MustParseAddr("127.0.0.1"), adapterIP) {
+		t.Fatal("expected 127.0.0.1 to be local")
+	}
+	if !IsLocalTargetIPv4(adapterIP, adapterIP) {
+		t.Fatalf("expected adapterIP %s to be local", adapterIP)
+	}
+	if !IsLocalTargetIPv4(adapterIP, netip.Addr{}) {
+		t.Fatalf("expected DefaultAdapterIP %s to be local when adapterIP is zero", adapterIP)
+	}
+	if IsLocalTargetIPv4(netip.MustParseAddr("198.51.100.99"), adapterIP) {
+		t.Fatal("expected TEST-NET-2 198.51.100.99 not to be local")
+	}
+	if IsLocalTargetIPv4(netip.MustParseAddr("0.0.0.0"), adapterIP) {
+		t.Fatal("expected 0.0.0.0 not to be a valid local dial target")
+	}
+	if IsLocalTargetIPv4(netip.MustParseAddr("::1"), adapterIP) {
+		t.Fatal("expected ::1 not to be local IPv4")
+	}
 }
 
 func TestListenerCacheTTLAndConcurrency(t *testing.T) {
@@ -242,6 +405,18 @@ func TestWin32StructLayouts(t *testing.T) {
 	check("offsetof(mibTCPRowOwnerPID.LocalAddr)", unsafe.Offsetof(tcpRow.LocalAddr), 4)
 	check("offsetof(mibTCPRowOwnerPID.LocalPort)", unsafe.Offsetof(tcpRow.LocalPort), 8)
 	check("offsetof(mibTCPRowOwnerPID.OwningPID)", unsafe.Offsetof(tcpRow.OwningPID), 20)
+
+	// MIB_TCP6ROW_OWNER_PID
+	var tcp6Row mibTCP6RowOwnerPID
+	check("sizeof(mibTCP6RowOwnerPID)", unsafe.Sizeof(tcp6Row), 56)
+	check("offsetof(mibTCP6RowOwnerPID.LocalAddr)", unsafe.Offsetof(tcp6Row.LocalAddr), 0)
+	check("offsetof(mibTCP6RowOwnerPID.LocalScopeID)", unsafe.Offsetof(tcp6Row.LocalScopeID), 16)
+	check("offsetof(mibTCP6RowOwnerPID.LocalPort)", unsafe.Offsetof(tcp6Row.LocalPort), 20)
+	check("offsetof(mibTCP6RowOwnerPID.RemoteAddr)", unsafe.Offsetof(tcp6Row.RemoteAddr), 24)
+	check("offsetof(mibTCP6RowOwnerPID.RemoteScopeID)", unsafe.Offsetof(tcp6Row.RemoteScopeID), 40)
+	check("offsetof(mibTCP6RowOwnerPID.RemotePort)", unsafe.Offsetof(tcp6Row.RemotePort), 44)
+	check("offsetof(mibTCP6RowOwnerPID.State)", unsafe.Offsetof(tcp6Row.State), 48)
+	check("offsetof(mibTCP6RowOwnerPID.OwningPID)", unsafe.Offsetof(tcp6Row.OwningPID), 52)
 
 	// Network byte order port conversion check (8080 = 0x1f90 -> low word 0x901f).
 	if got := decodeNetworkPort(0xabcd901f); got != 8080 {

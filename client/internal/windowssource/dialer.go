@@ -67,6 +67,9 @@ func New(stateDir string, logger *slog.Logger) (*Dialer, error) {
 	}
 
 	cleanup := func() error {
+		if !adapter.firewallRuleOwned {
+			return nil
+		}
 		if err := removeFirewallRule(); err != nil {
 			if logger != nil {
 				logger.Warn("failed to delete Windows firewall rule during close", "rule", FirewallRuleName, "error", err)
@@ -86,8 +89,7 @@ func New(stateDir string, logger *slog.Logger) (*Dialer, error) {
 		cleanup,
 	)
 	if err != nil {
-		_ = removeFirewallRule()
-		_ = adapter.device.Close()
+		cleanupAdapterOnErr(adapter.firewallRuleOwned, removeFirewallRule, adapter.device.Close)
 		return nil, err
 	}
 	return d, nil
@@ -237,8 +239,8 @@ func (d *Dialer) EligibleTCP(ctx context.Context, visitor netip.Addr, target net
 	if !targetAddr.Is4() {
 		return false, fmt.Sprintf("target %s is not IPv4", targetAddr)
 	}
-	if !targetAddr.IsLoopback() && targetAddr != d.adapterIP && !targetAddr.IsUnspecified() {
-		return false, fmt.Sprintf("target %s is not loopback or Wintun adapter IP %s", targetAddr, d.adapterIP)
+	if !IsLocalTargetIPv4(targetAddr, d.adapterIP) {
+		return false, fmt.Sprintf("target %s is not a local IPv4 address or Wintun adapter IP %s", targetAddr, d.adapterIP)
 	}
 
 	ok, err := d.listeners.HasWildcardOrAddrTCPListener(target.Port(), d.adapterIP)
@@ -246,7 +248,7 @@ func (d *Dialer) EligibleTCP(ctx context.Context, visitor netip.Addr, target net
 		return false, fmt.Sprintf("probe local TCP listener for port %d failed: %v", target.Port(), err)
 	}
 	if !ok {
-		return false, fmt.Sprintf("port %d is not listening on 0.0.0.0 or %s", target.Port(), d.adapterIP)
+		return false, fmt.Sprintf("port %d is not listening on 0.0.0.0, ::, or %s", target.Port(), d.adapterIP)
 	}
 	return true, ""
 }

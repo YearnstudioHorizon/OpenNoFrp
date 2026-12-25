@@ -9,7 +9,41 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
+
+var (
+	windowsRenameRetryAttempts = 5
+	windowsRenameRetryDelay    = 150 * time.Millisecond
+	windowsRenameFn            = os.Rename
+)
+
+func isRetryableWindowsRenameError(err error) bool {
+	return errors.Is(err, windows.ERROR_SHARING_VIOLATION) ||
+		errors.Is(err, windows.ERROR_LOCK_VIOLATION) ||
+		errors.Is(err, windows.ERROR_ACCESS_DENIED)
+}
+
+func renameWithRetry(oldpath, newpath string) error {
+	attempts := windowsRenameRetryAttempts
+	if attempts < 1 {
+		attempts = 1
+	}
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		err := windowsRenameFn(oldpath, newpath)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if !isRetryableWindowsRenameError(err) || i+1 == attempts {
+			return err
+		}
+		time.Sleep(windowsRenameRetryDelay)
+	}
+	return lastErr
+}
 
 // installExecutable safely replaces a potentially running Windows executable:
 // Windows forbids overwriting or deleting an active .exe image, but allows
@@ -20,12 +54,12 @@ func installExecutable(tmpPath, execPath string) error {
 		return fmt.Errorf("清理旧备份文件失败: %w (请确认是否有管理员权限)", err)
 	}
 
-	if err := os.Rename(execPath, backupPath); err != nil {
+	if err := renameWithRetry(execPath, backupPath); err != nil {
 		return fmt.Errorf("备份当前执行文件失败: %w (请确认是否有管理员权限)", err)
 	}
 
-	if err := os.Rename(tmpPath, execPath); err != nil {
-		if rollbackErr := os.Rename(backupPath, execPath); rollbackErr != nil {
+	if err := renameWithRetry(tmpPath, execPath); err != nil {
+		if rollbackErr := renameWithRetry(backupPath, execPath); rollbackErr != nil {
 			return fmt.Errorf("替换当前执行文件失败: %w (且回滚旧版本失败: %v)", err, rollbackErr)
 		}
 		return fmt.Errorf("替换当前执行文件失败（已回滚旧版本）: %w (请确认是否有管理员权限)", err)
@@ -46,7 +80,7 @@ func RestorePrevious(execPath string) error {
 		return fmt.Errorf("清理待回滚的新执行文件 %s 失败: %w", execPath, err)
 	}
 
-	if err := os.Rename(backupPath, execPath); err != nil {
+	if err := renameWithRetry(backupPath, execPath); err != nil {
 		return fmt.Errorf("恢复备份文件 %s 失败: %w", backupPath, err)
 	}
 	return nil
@@ -91,7 +125,7 @@ func removeOrRotateFile(targetPath, baseExecPath string) error {
 	// File may still be mapped by a running/exiting process; Windows allows
 	// renaming it to a fresh path in the same directory.
 	stalePath := fmt.Sprintf("%s.old.%d", baseExecPath, time.Now().UnixNano())
-	if renameErr := os.Rename(targetPath, stalePath); renameErr != nil {
+	if renameErr := renameWithRetry(targetPath, stalePath); renameErr != nil {
 		return fmt.Errorf("remove %s (%v) and rotate to %s (%w)", targetPath, removeErr, stalePath, renameErr)
 	}
 	return nil

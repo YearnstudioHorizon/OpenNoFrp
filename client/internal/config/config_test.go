@@ -21,6 +21,31 @@ func TestPlatformDefaultPaths(t *testing.T) {
 		}
 
 		t.Setenv("ProgramData", "")
+		t.Setenv("ALLUSERSPROFILE", `D:\AllUsersData`)
+		t.Setenv("SystemDrive", "E:")
+		if got, want := DefaultConfigPath(), `D:\AllUsersData\OpenNoFrp\client\client.toml`; got != want {
+			t.Fatalf("ALLUSERSPROFILE DefaultConfigPath() = %q, want %q", got, want)
+		}
+		if got, want := DefaultStateDir(), `D:\AllUsersData\OpenNoFrp\client`; got != want {
+			t.Fatalf("ALLUSERSPROFILE DefaultStateDir() = %q, want %q", got, want)
+		}
+		if got, want := DefaultLogFile(), `D:\AllUsersData\OpenNoFrp\client\logs\client.log`; got != want {
+			t.Fatalf("ALLUSERSPROFILE DefaultLogFile() = %q, want %q", got, want)
+		}
+
+		t.Setenv("ALLUSERSPROFILE", "")
+		t.Setenv("SystemDrive", "E:")
+		if got, want := DefaultConfigPath(), `E:\ProgramData\OpenNoFrp\client\client.toml`; got != want {
+			t.Fatalf("SystemDrive DefaultConfigPath() = %q, want %q", got, want)
+		}
+		if got, want := DefaultStateDir(), `E:\ProgramData\OpenNoFrp\client`; got != want {
+			t.Fatalf("SystemDrive DefaultStateDir() = %q, want %q", got, want)
+		}
+		if got, want := DefaultLogFile(), `E:\ProgramData\OpenNoFrp\client\logs\client.log`; got != want {
+			t.Fatalf("SystemDrive DefaultLogFile() = %q, want %q", got, want)
+		}
+
+		t.Setenv("SystemDrive", "")
 		if got, want := DefaultConfigPath(), `C:\ProgramData\OpenNoFrp\client\client.toml`; got != want {
 			t.Fatalf("fallback DefaultConfigPath() = %q, want %q", got, want)
 		}

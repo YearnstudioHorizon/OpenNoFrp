@@ -11,18 +11,41 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"opennofrp/pkg/winsec"
 )
 
 const (
-	defaultMaxFileSize int64 = 10 * 1024 * 1024 // 10 MiB
-	defaultMaxBackups        = 3
+	defaultMaxFileSize   int64 = 10 * 1024 * 1024 // 10 MiB
+	defaultMaxBackups          = 3
+	defaultRotateBackoff       = 30 * time.Second
 )
 
 type noopCloser struct{}
 
 func (noopCloser) Close() error { return nil }
+
+// tolerantMultiWriter 优先写入主输出（日志文件），再尽力写入辅助输出（如 stdout）。
+// 当辅助输出因无控制台/闭合句柄等原因报错时，不会阻断或吞掉主输出的写入。
+type tolerantMultiWriter struct {
+	primary   io.Writer
+	secondary io.Writer
+}
+
+func (m *tolerantMultiWriter) Write(p []byte) (int, error) {
+	if m.primary == nil {
+		if m.secondary == nil {
+			return len(p), nil
+		}
+		return m.secondary.Write(p)
+	}
+	n, err := m.primary.Write(p)
+	if m.secondary != nil {
+		_, _ = m.secondary.Write(p)
+	}
+	return n, err
+}
 
 // ParseLevel 将字符串日志级别解析为 slog.Level，无法识别时回退为 Info。
 func ParseLevel(level string) slog.Level {
@@ -58,7 +81,7 @@ func newLoggerWithLimits(level, filePath string, alsoStdout bool, maxBytes int64
 		}
 		closer = rw
 		if alsoStdout {
-			out = io.MultiWriter(os.Stdout, rw)
+			out = &tolerantMultiWriter{primary: rw, secondary: os.Stdout}
 		} else {
 			out = rw
 		}
@@ -72,13 +95,18 @@ func newLoggerWithLimits(level, filePath string, alsoStdout bool, maxBytes int64
 
 // rotatingFileWriter 是一个线程安全的按大小轮转日志文件写入器。
 type rotatingFileWriter struct {
-	mu         sync.Mutex
-	path       string
-	maxBytes   int64
-	maxBackups int
-	file       *os.File
-	size       int64
-	closed     bool
+	mu              sync.Mutex
+	path            string
+	maxBytes        int64
+	maxBackups      int
+	rotateBackoff   time.Duration
+	now             func() time.Time
+	renameFn        func(oldpath, newpath string) error
+	removeFn        func(name string) error
+	file            *os.File
+	size            int64
+	nextRotateRetry time.Time
+	closed          bool
 }
 
 func newRotatingFileWriter(path string, maxBytes int64, maxBackups int) (*rotatingFileWriter, error) {
@@ -95,14 +123,46 @@ func newRotatingFileWriter(path string, maxBytes int64, maxBackups int) (*rotati
 		return nil, fmt.Errorf("logutil: create log dir: %w", err)
 	}
 	w := &rotatingFileWriter{
-		path:       path,
-		maxBytes:   maxBytes,
-		maxBackups: maxBackups,
+		path:          path,
+		maxBytes:      maxBytes,
+		maxBackups:    maxBackups,
+		rotateBackoff: defaultRotateBackoff,
+		now:           time.Now,
+		renameFn:      os.Rename,
+		removeFn:      os.Remove,
 	}
 	if err := w.openLocked(); err != nil {
 		return nil, err
 	}
 	return w, nil
+}
+
+func (w *rotatingFileWriter) nowTime() time.Time {
+	if w.now != nil {
+		return w.now()
+	}
+	return time.Now()
+}
+
+func (w *rotatingFileWriter) backoffDuration() time.Duration {
+	if w.rotateBackoff > 0 {
+		return w.rotateBackoff
+	}
+	return defaultRotateBackoff
+}
+
+func (w *rotatingFileWriter) rename(oldpath, newpath string) error {
+	if w.renameFn != nil {
+		return w.renameFn(oldpath, newpath)
+	}
+	return os.Rename(oldpath, newpath)
+}
+
+func (w *rotatingFileWriter) remove(name string) error {
+	if w.removeFn != nil {
+		return w.removeFn(name)
+	}
+	return os.Remove(name)
 }
 
 func (w *rotatingFileWriter) openLocked() error {
@@ -137,8 +197,11 @@ func (w *rotatingFileWriter) Write(p []byte) (int, error) {
 		}
 	}
 	if w.maxBytes > 0 && w.size > 0 && w.size+int64(len(p)) > w.maxBytes {
-		if err := w.rotateLocked(); err != nil {
-			return 0, err
+		now := w.nowTime()
+		if w.nextRotateRetry.IsZero() || !now.Before(w.nextRotateRetry) {
+			if err := w.rotateLocked(); err != nil {
+				return 0, err
+			}
 		}
 	}
 	n, err := w.file.Write(p)
@@ -147,6 +210,22 @@ func (w *rotatingFileWriter) Write(p []byte) (int, error) {
 }
 
 func (w *rotatingFileWriter) rotateLocked() error {
+	if err := w.tryRotateLocked(); err != nil {
+		w.nextRotateRetry = w.nowTime().Add(w.backoffDuration())
+		// 轮转失败（例如 Windows 上外部只读句柄或杀软占用）时，以追加模式重新打开原日志文件，
+		// 防止 w.file 悬空造成日志黑洞；冷却期内直接追加，到期后再重试轮转。
+		if w.file == nil {
+			if reopenErr := w.openLocked(); reopenErr != nil {
+				return errors.Join(err, reopenErr)
+			}
+		}
+		return nil
+	}
+	w.nextRotateRetry = time.Time{}
+	return nil
+}
+
+func (w *rotatingFileWriter) tryRotateLocked() error {
 	if w.file != nil {
 		if err := w.file.Close(); err != nil {
 			w.file = nil
@@ -156,14 +235,30 @@ func (w *rotatingFileWriter) rotateLocked() error {
 	}
 
 	if w.maxBackups == 0 {
-		if err := os.Remove(w.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := w.remove(w.path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("logutil: remove log file: %w", err)
 		}
 		return w.openLocked()
 	}
 
+	// 先尝试将当前活跃日志移至暂存名，若当前日志正被外部读句柄或杀软占用，
+	// 立即返回错误且不破坏已有 .1/.2/.3 备份链。
+	staging := w.path + ".rotating"
+	_ = w.remove(staging)
+	if err := w.rename(w.path, staging); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return w.openLocked()
+		}
+		return fmt.Errorf("logutil: stage active log %s -> %s: %w", w.path, staging, err)
+	}
+
+	restoreStaging := func() {
+		_ = w.rename(staging, w.path)
+	}
+
 	oldest := fmt.Sprintf("%s.%d", w.path, w.maxBackups)
-	if err := os.Remove(oldest); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := w.remove(oldest); err != nil && !errors.Is(err, os.ErrNotExist) {
+		restoreStaging()
 		return fmt.Errorf("logutil: remove oldest backup %s: %w", oldest, err)
 	}
 
@@ -174,18 +269,21 @@ func (w *rotatingFileWriter) rotateLocked() error {
 			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
+			restoreStaging()
 			return fmt.Errorf("logutil: stat backup %s: %w", src, err)
 		}
-		_ = os.Remove(dst)
-		if err := os.Rename(src, dst); err != nil {
+		_ = w.remove(dst)
+		if err := w.rename(src, dst); err != nil {
+			restoreStaging()
 			return fmt.Errorf("logutil: shift backup %s -> %s: %w", src, dst, err)
 		}
 	}
 
 	firstBackup := fmt.Sprintf("%s.1", w.path)
-	_ = os.Remove(firstBackup)
-	if err := os.Rename(w.path, firstBackup); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("logutil: rotate %s -> %s: %w", w.path, firstBackup, err)
+	_ = w.remove(firstBackup)
+	if err := w.rename(staging, firstBackup); err != nil {
+		restoreStaging()
+		return fmt.Errorf("logutil: rotate %s -> %s: %w", staging, firstBackup, err)
 	}
 
 	return w.openLocked()

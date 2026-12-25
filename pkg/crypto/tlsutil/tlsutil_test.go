@@ -91,6 +91,57 @@ func TestLoadOrCreateCert(t *testing.T) {
 	}
 }
 
+func TestLoadOrCreateCertPreservesExistingSharedDir(t *testing.T) {
+	base := t.TempDir()
+	sharedDir := filepath.Join(base, "shared-certs")
+	if err := os.MkdirAll(sharedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(sharedDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	certPath := filepath.Join(sharedDir, "server.crt")
+	keyPath := filepath.Join(sharedDir, "server.key")
+	if _, _, err := LoadOrCreateCert(certPath, keyPath, []string{"127.0.0.1"}); err != nil {
+		t.Fatalf("LoadOrCreateCert in existing shared dir failed: %v", err)
+	}
+
+	if runtime.GOOS != "windows" {
+		di, err := os.Stat(sharedDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if di.Mode().Perm() != 0o755 {
+			t.Fatalf("existing sharedDir perm changed to %#o, want 0755", di.Mode().Perm())
+		}
+		ki, err := os.Stat(keyPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ki.Mode().Perm() != 0o600 {
+			t.Fatalf("key perm = %#o, want 0600", ki.Mode().Perm())
+		}
+	}
+
+	// Brand-new private directory should be created and restricted.
+	newDir := filepath.Join(base, "brand-new-certs")
+	if _, _, err := LoadOrCreateCert(filepath.Join(newDir, "server.crt"), filepath.Join(newDir, "server.key"), []string{"127.0.0.1"}); err != nil {
+		t.Fatalf("LoadOrCreateCert in new dir failed: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		di, err := os.Stat(newDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if di.Mode().Perm() != 0o700 {
+			t.Fatalf("newDir perm = %#o, want 0700", di.Mode().Perm())
+		}
+	}
+}
+
 func TestClientTLSConfigVerify(t *testing.T) {
 	_, _, fp, err := GenerateSelfSignedCert([]string{"127.0.0.1"})
 	if err != nil {

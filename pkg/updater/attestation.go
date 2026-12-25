@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"opennofrp/pkg/winsec"
 )
 
 //go:embed release.sh
@@ -81,14 +83,62 @@ type assetDigest struct {
 	hex  string
 }
 
+func createSecureAttestationTempDir() (string, error) {
+	var candidates []string
+	if customDir := strings.TrimSpace(os.Getenv("OPENNOFRP_UPDATER_TMPDIR")); customDir != "" {
+		if err := winsec.EnsurePrivateDir(customDir); err == nil {
+			candidates = append(candidates, customDir)
+		}
+	}
+	if execPath, err := executablePath(); err == nil && execPath != "" {
+		if execDir := filepath.Dir(execPath); execDir != "" {
+			candidates = append(candidates, execDir)
+		}
+	}
+	// 最后回退至系统临时目录
+	candidates = append(candidates, "")
+	return createSecureTempDir(candidates, "opennofrp-attestation-*")
+}
+
+func createSecureTempDir(candidates []string, pattern string) (string, error) {
+	var lastErr error
+	seen := make(map[string]struct{}, len(candidates))
+	for _, base := range candidates {
+		key := base
+		if key != "" {
+			key = strings.ToLower(filepath.Clean(key))
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+
+		dir, err := os.MkdirTemp(base, pattern)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if err := winsec.RestrictDir(dir); err != nil {
+			_ = os.RemoveAll(dir)
+			lastErr = err
+			continue
+		}
+		return dir, nil
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("updater: no writable temp directory candidate available")
+	}
+	return "", lastErr
+}
+
 func fetchVerifiedDigest(ctx context.Context, base, tag, asset string) (assetDigest, error) {
-	dir, err := os.MkdirTemp("", "opennofrp-attestation-")
+	dir, err := createSecureAttestationTempDir()
 	if err != nil {
 		return assetDigest{}, err
 	}
 	defer os.RemoveAll(dir)
 	for _, name := range []string{releaseManifest, releaseBundle} {
-		f, err := os.Create(filepath.Join(dir, name))
+		f, err := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err != nil {
 			return assetDigest{}, err
 		}

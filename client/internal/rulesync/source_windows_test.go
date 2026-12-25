@@ -650,3 +650,109 @@ func TestWindowsPlainTCPAndProxyProtocolV1V2(t *testing.T) {
 		}
 	})
 }
+
+func TestWindowsSourceCloseDoesNotBlockDuringSlowInit(t *testing.T) {
+	r := New(slog.New(slog.NewTextHandler(io.Discard, nil)), t.TempDir())
+	r.source.isElevatedFn = func() bool { return true }
+
+	initStarted := make(chan struct{})
+	releaseInit := make(chan struct{})
+	lateDialer := newFakeWindowsDialer(func(context.Context, netip.AddrPort, netip.AddrPort) (net.Conn, error) {
+		return nil, errors.New("unexpected dial on closed dialer")
+	})
+	r.source.newDialerFn = func(string, *slog.Logger) (windowsSourceDialer, error) {
+		close(initStarted)
+		<-releaseInit
+		return lateDialer, nil
+	}
+
+	initErrCh := make(chan error, 1)
+	go func() {
+		_, err := r.source.getContext(context.Background(), r.StateDir, r.Logger)
+		initErrCh <- err
+	}()
+
+	select {
+	case <-initStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for slow init to start")
+	}
+
+	waiterErrCh := make(chan error, 1)
+	go func() {
+		_, err := r.source.getContext(context.Background(), r.StateDir, r.Logger)
+		waiterErrCh <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+
+	// Close must return promptly without waiting for newDialerFn.
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- r.Close()
+	}()
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close returned error: %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		close(releaseInit)
+		t.Fatal("Close blocked while newDialerFn was still initializing")
+	}
+
+	// Concurrent waiter must also unblock immediately on Close.
+	select {
+	case err := <-waiterErrCh:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("waiter err = %v, want net.ErrClosed", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		close(releaseInit)
+		t.Fatal("waiting getContext did not unblock on Close")
+	}
+
+	// Release slow init: newly constructed dialer must be closed immediately.
+	close(releaseInit)
+	select {
+	case err := <-initErrCh:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("init caller err = %v, want net.ErrClosed", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("init caller did not return after release")
+	}
+	if lateDialer.closed.Load() != 1 {
+		t.Fatalf("late dialer Close count = %d, want 1", lateDialer.closed.Load())
+	}
+}
+
+func TestWindowsSourceNonLocalTargetSkipsWintunInit(t *testing.T) {
+	r := New(slog.New(slog.NewTextHandler(io.Discard, nil)), t.TempDir())
+	t.Cleanup(func() { _ = r.Close() })
+
+	var newCalled atomic.Int32
+	r.source.isElevatedFn = func() bool { return true }
+	r.source.newDialerFn = func(string, *slog.Logger) (windowsSourceDialer, error) {
+		newCalled.Add(1)
+		return nil, errors.New("should not init Wintun for non-local target")
+	}
+
+	for _, localIP := range []string{"198.51.100.99", "0.0.0.0", "::1"} {
+		conn, err := r.dialPreservingSource(context.Background(), protocol.Rule{
+			ID:               50,
+			Name:             "remote-backend",
+			LocalIP:          localIP,
+			LocalPort:        8080,
+			PreserveSourceIP: true,
+		}, protocol.StreamMetadata{
+			ClientAddr: net.ParseIP("203.0.113.10"),
+			ClientPort: 41234,
+		}, "")
+		if conn != nil || err != nil {
+			t.Fatalf("dialPreservingSource(%s) = (%v, %v), want (nil, nil)", localIP, conn, err)
+		}
+	}
+	if newCalled.Load() != 0 {
+		t.Fatalf("newDialerFn called %d times for non-local targets, want 0", newCalled.Load())
+	}
+}

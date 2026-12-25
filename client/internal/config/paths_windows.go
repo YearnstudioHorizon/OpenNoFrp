@@ -12,6 +12,15 @@ func programDataDir() string {
 	if v := strings.TrimSpace(os.Getenv("ProgramData")); v != "" {
 		return v
 	}
+	if v := strings.TrimSpace(os.Getenv("ALLUSERSPROFILE")); v != "" {
+		return v
+	}
+	if sd := strings.TrimSpace(os.Getenv("SystemDrive")); sd != "" {
+		sd = strings.TrimRight(sd, `\/`)
+		if sd != "" {
+			return filepath.Join(sd+`\`, "ProgramData")
+		}
+	}
 	return `C:\ProgramData`
 }
 
