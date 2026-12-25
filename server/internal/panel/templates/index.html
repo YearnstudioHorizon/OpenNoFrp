@@ -80,7 +80,7 @@
 
   {{if eq .Page "onboard"}}<section class="card" id="onboard">
     <h2>接入新机器</h2>
-    <p class="desc">为 Linux 或 macOS 客户端生成一次性接入信息。</p>
+    <p class="desc">为 Linux、macOS 或 Windows 客户端生成一次性接入信息。</p>
     <form method="post" action="/register-token"><input type="hidden" name="csrf_token" value="{{.CSRF}}">
       <div class="form-grid">
         <div class="field">
@@ -100,10 +100,19 @@
 
     {{if .NewToken}}
     <div style="margin-top:18px">
-      <p class="desc" style="margin-bottom:8px">{{if .ClientConfig}}将配置保存为客户端的 client.toml，然后用已安装的客户端启动注册。令牌仅可使用一次。{{else}}一次性安装命令，令牌仅可使用一次。{{end}}</p>
+      <p class="desc" style="margin-bottom:8px">{{if .ClientConfig}}将配置保存为客户端的 client.toml，然后用已安装的客户端启动注册。令牌仅可使用一次。{{else}}Linux / macOS 一次性安装命令，令牌仅可使用一次。{{end}}</p>
       <div class="code-block">
         <pre id="installcmd" tabindex="0">{{.NewToken}}</pre>
         <button class="btn btn-sm copy" type="button" data-copy-target="#installcmd">复制</button>
+      </div>
+    </div>
+    {{end}}
+    {{if .NewTokenWindows}}
+    <div style="margin-top:18px">
+      <p class="desc" style="margin-bottom:8px">Windows（管理员 PowerShell）一次性安装命令，令牌仅可使用一次（需已安装 GitHub CLI <code>gh</code> 以校验发布签名）：</p>
+      <div class="code-block">
+        <pre id="installcmd-windows" tabindex="0">{{.NewTokenWindows}}</pre>
+        <button class="btn btn-sm copy" type="button" data-copy-target="#installcmd-windows">复制</button>
       </div>
     </div>
     {{end}}

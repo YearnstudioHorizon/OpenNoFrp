@@ -1,5 +1,3 @@
-//go:build !windows
-
 // Package config 负责加载并校验 OpenNoFrp Client 的配置。
 //
 // 文件格式为 TOML。经过产品化重构后，Client 不再自行定义 [[proxy]] 规则：
@@ -12,8 +10,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 
 	"github.com/BurntSushi/toml"
+
+	"opennofrp/pkg/winsec"
 )
 
 // Config 是 Client 的顶层配置，通常从 /etc/opennofrp/client.toml（Linux）
@@ -85,9 +86,6 @@ func LoadCredentials(path string) (*Credentials, error) {
 // SaveCredentials 以仅所有者可访问的权限将永久凭据原子地写入 path
 // （client_secret 等同于密码）。
 func SaveCredentials(path string, c Credentials) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return fmt.Errorf("config: mkdir for credentials: %w", err)
-	}
 	data := fmt.Sprintf("client_id = %q\nclient_secret = %q\nfingerprint = %q\n", c.ClientID, c.ClientSecret, c.Fingerprint)
 	return writePrivateFile(path, []byte(data))
 }
@@ -115,14 +113,22 @@ func SaveServerPin(path string, pin ServerPin) error {
 
 func writePrivateFile(path string, data []byte) error {
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	_, statErr := os.Stat(dir)
+	dirCreated := os.IsNotExist(statErr)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
+	}
+	if dirCreated {
+		if err := winsec.RestrictDir(dir); err != nil {
+			return fmt.Errorf("config: restrict dir %s: %w", dir, err)
+		}
 	}
 	tmp, err := os.CreateTemp(dir, ".opennofrp-*")
 	if err != nil {
 		return err
 	}
-	defer os.Remove(tmp.Name())
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
 	if _, err := tmp.Write(data); err != nil {
 		tmp.Close()
 		return err
@@ -134,7 +140,16 @@ func writePrivateFile(path string, data []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), path)
+	if err := winsec.RestrictFile(tmpPath); err != nil {
+		return fmt.Errorf("config: restrict temp file %s: %w", tmpPath, err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	if err := winsec.RestrictFile(path); err != nil {
+		return fmt.Errorf("config: restrict file %s: %w", path, err)
+	}
+	return nil
 }
 
 // Load 从给定路径读取并校验 Config。
@@ -181,7 +196,11 @@ func validate(cfg *Config) error {
 // ExampleTOML 返回一份带注释的示例配置，供安装脚本生成初始配置文件。
 // 重构之后这里不再有 [[proxy]] 段 —— 规则改为在 Web 面板中创建。
 func ExampleTOML() string {
-	return `# OpenNoFrp Client configuration
+	logFileExample := DefaultLogFile()
+	if logFileExample == "" {
+		logFileExample = "/var/log/opennofrp/client.log"
+	}
+	return fmt.Sprintf(`# OpenNoFrp Client configuration
 # Forwarding rules are NOT defined here. Open the Server's web panel,
 # register this machine, and create rules there; they are pushed to this
 # Client automatically over the control connection.
@@ -207,8 +226,8 @@ reconnect_max_seconds = 60
 
 [log]
 level = "info"
-# file = "/var/log/opennofrp/client.log"  # empty = stdout
-`
+# file = %s  # empty = stdout
+`, strconv.Quote(logFileExample))
 }
 
 // WriteExampleConfig 将初始配置文件写入 path；若文件已存在则失败
@@ -217,5 +236,8 @@ func WriteExampleConfig(path string) error {
 	if _, err := os.Stat(path); err == nil {
 		return fmt.Errorf("config: %s already exists, refusing to overwrite", path)
 	}
-	return os.WriteFile(path, []byte(ExampleTOML()), 0o600)
+	if err := os.WriteFile(path, []byte(ExampleTOML()), 0o600); err != nil {
+		return err
+	}
+	return winsec.RestrictFile(path)
 }

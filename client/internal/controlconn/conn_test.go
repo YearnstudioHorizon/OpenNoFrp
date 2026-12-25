@@ -1,5 +1,3 @@
-//go:build !windows
-
 package controlconn
 
 import (
@@ -15,7 +13,9 @@ import (
 )
 
 func TestRunOnceCancellationDuringTLSHandshake(t *testing.T) {
-	t.Setenv("OPENNOFRP_CREDENTIALS", filepath.Join(t.TempDir(), "credentials.toml"))
+	dir := t.TempDir()
+	t.Setenv("OPENNOFRP_CLIENT_CONFIG", filepath.Join(dir, "client.toml"))
+	t.Setenv("OPENNOFRP_CREDENTIALS", filepath.Join(dir, "credentials.toml"))
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

@@ -36,16 +36,16 @@ jobs:
           - goos: darwin
             goarch: arm64
             build_client: true
-          # Windows AMD64（仅构建服务端）
+          # Windows AMD64 / ARM64 / 386
           - goos: windows
             goarch: amd64
-            build_client: false
+            build_client: true
           - goos: windows
             goarch: arm64
-            build_client: false
+            build_client: true
           - goos: windows
             goarch: '386'
-            build_client: false
+            build_client: true
 
     steps:
       - name: Checkout Code
@@ -99,11 +99,14 @@ jobs:
             VPN_BIN="${VPN_BIN}.exe"
           fi
           go build -ldflags="${LDFLAGS}" -o "dist/${VPN_BIN}" ./vpn/cmd/opennofrp-vpn
-          cp vpn/internal/network/assets/WINTUN-LICENSE.txt dist/WINTUN-LICENSE.txt
+          cp pkg/wintunutil/assets/WINTUN-LICENSE.txt dist/WINTUN-LICENSE.txt
 
-          # 2. 编译 Client (Linux 使用 TPROXY/Netns，macOS 使用 utun/PF 保留 IPv4 来源地址)
+          # 2. 编译 Client (Linux 使用 TPROXY/Netns，macOS 使用 utun/PF，Windows 使用 Wintun+gVisor)
           if [ "${{ matrix.build_client }}" = "true" ]; then
             CLIENT_BIN="opennofrp-client-${{ matrix.goos }}-${{ matrix.goarch }}"
+            if [ "${{ matrix.goos }}" = "windows" ]; then
+              CLIENT_BIN="${CLIENT_BIN}.exe"
+            fi
             echo "Building ${CLIENT_BIN}..."
             go build -ldflags="${LDFLAGS}" -o "dist/${CLIENT_BIN}" ./client/cmd/opennofrp-client
           fi
@@ -114,7 +117,7 @@ jobs:
           TAG="${{ steps.vars.outputs.tag }}"
           # 将压缩包直接生成在 dist 目录下，避免创建 packages 子目录导致后续 sha256sum * 报错
           if [ "${{ matrix.goos }}" = "windows" ]; then
-            zip -9 "opennofrp-server-${TAG}-${{ matrix.goos }}-${{ matrix.goarch }}.zip" opennofrp-server-* opennofrp-vpn-* WINTUN-LICENSE.txt
+            zip -9 "opennofrp-${TAG}-${{ matrix.goos }}-${{ matrix.goarch }}.zip" opennofrp-* WINTUN-LICENSE.txt
           else
             tar -czvf "opennofrp-${TAG}-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz" opennofrp-* WINTUN-LICENSE.txt
           fi
@@ -147,13 +150,14 @@ jobs:
       - name: Package installers and release manifest
         run: |
           cp install/linux-{client-install,client-uninstall,server-uninstall}.sh release-assets/
+          cp install/windows-{client-install,client-uninstall}.ps1 release-assets/
           {
             printf '#!/bin/bash\n'
             cat pkg/updater/release.sh
             tail -n +2 install/linux-server-install.sh
           } > release-assets/linux-server-install.sh
           cd release-assets
-          for asset in opennofrp-* linux-*.sh WINTUN-LICENSE.txt; do
+          for asset in opennofrp-* linux-*.sh windows-*.ps1 WINTUN-LICENSE.txt; do
             digest=$(sha256sum "$asset")
             printf '%s %s %s\n' "${digest%% *}" "$(stat -c '%s' "$asset")" "$asset"
           done > release-manifest.txt
@@ -166,6 +170,7 @@ jobs:
           subject-path: |
             release-assets/release-manifest.txt
             release-assets/linux-*.sh
+            release-assets/windows-*.ps1
 
       - name: Attach provenance bundle
         env:

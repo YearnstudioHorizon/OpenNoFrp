@@ -3,8 +3,10 @@ package store
 import (
 	"context"
 	"database/sql"
+	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -245,5 +247,79 @@ func TestRegisterClientConsumesTokenAndCreatesOneIdentity(t *testing.T) {
 	clients, err := st.ListClients(ctx)
 	if err != nil || len(clients) != 1 || clients[0].Name != "device label" {
 		t.Fatalf("want one registered device using the token label, got %v, %v", clients, err)
+	}
+}
+
+func TestOpenCreatesParentDirAndRestrictsFile(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "nested", "state", "opennofrp.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open nested db path failed: %v", err)
+	}
+	exists, err := st.AdminExists(context.Background())
+	if err != nil {
+		st.Close()
+		t.Fatalf("AdminExists failed: %v", err)
+	}
+	if exists {
+		st.Close()
+		t.Fatal("expected fresh db to have no admin")
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	fi, err := os.Stat(dbPath)
+	if err != nil {
+		t.Fatalf("stat db failed: %v", err)
+	}
+	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
+		t.Fatalf("db perm = %#o, want 0600", fi.Mode().Perm())
+	}
+}
+
+func TestOpenPreservesExistingParentDirAndSnapshotRestrictsFile(t *testing.T) {
+	base := t.TempDir()
+	sharedDir := filepath.Join(base, "existing-shared")
+	if err := os.MkdirAll(sharedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(sharedDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	dbPath := filepath.Join(sharedDir, "opennofrp.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open in existing dir failed: %v", err)
+	}
+	defer st.Close()
+
+	if runtime.GOOS != "windows" {
+		di, err := os.Stat(sharedDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if di.Mode().Perm() != 0o755 {
+			t.Fatalf("existing shared dir perm changed to %#o, want 0755", di.Mode().Perm())
+		}
+		for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+			if fi, err := os.Stat(p); err == nil && fi.Mode().Perm() != 0o600 {
+				t.Fatalf("%s perm = %#o, want 0600", p, fi.Mode().Perm())
+			}
+		}
+	}
+
+	snapshotPath := filepath.Join(base, "migration-snapshot.db")
+	if err := st.SnapshotForMigration(context.Background(), snapshotPath); err != nil {
+		t.Fatalf("SnapshotForMigration failed: %v", err)
+	}
+	snapInfo, err := os.Stat(snapshotPath)
+	if err != nil {
+		t.Fatalf("stat snapshot failed: %v", err)
+	}
+	if runtime.GOOS != "windows" && snapInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("snapshot perm = %#o, want 0600", snapInfo.Mode().Perm())
 	}
 }

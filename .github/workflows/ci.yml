@@ -59,8 +59,8 @@ jobs:
           go test -c -o "$RUNNER_TEMP/tproxy-test" ./client/internal/tproxy
           sudo env OPENNOFRP_TEST_NETNS=1 unshare --net "$RUNNER_TEMP/tproxy-test" -test.run '^TestRuntimeSetupAndRecoveryInNamespace$' -test.v
 
-  windows-vpn:
-    name: Windows VPN (${{ matrix.goarch }})
+  windows-cross-build:
+    name: Windows cross build (${{ matrix.goarch }})
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -71,12 +71,54 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - name: Build Windows VPN
+      - name: Build and vet Windows binaries
         env:
           GOOS: windows
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: "0"
-        run: go build ./vpn/cmd/opennofrp-vpn
+        run: |
+          mkdir -p "$RUNNER_TEMP/win-${{ matrix.goarch }}"
+          go vet ./vpn/... ./client/... ./server/... ./pkg/...
+          go build -o "$RUNNER_TEMP/win-${{ matrix.goarch }}/" ./vpn/cmd/opennofrp-vpn ./client/cmd/opennofrp-client ./server/cmd/opennofrp-server
+
+  windows-test:
+    name: Windows test & PowerShell AST
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: PowerShell syntax & ASCII check
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $scripts = @('pkg/updater/release.ps1') + @(Get-ChildItem -Path 'install/windows-client-*.ps1' | ForEach-Object { $_.FullName })
+          if ($scripts.Count -lt 3) {
+            throw "Expected at least 3 PowerShell scripts, found $($scripts.Count)"
+          }
+          foreach ($path in $scripts) {
+            $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $path).Path)
+            for ($i = 0; $i -lt $bytes.Length; $i++) {
+              if ($bytes[$i] -gt 127) {
+                throw "Non-ASCII byte 0x$($bytes[$i].ToString('X2')) at offset $i in $path"
+              }
+            }
+            $content = [System.Text.Encoding]::ASCII.GetString($bytes)
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseInput($content, [ref]$tokens, [ref]$errors)
+            if ($errors -and $errors.Count -gt 0) {
+              $msg = ($errors | ForEach-Object { $_.ToString() }) -join '; '
+              throw "PowerShell AST parse errors in ${path}: $msg"
+            }
+            Write-Host "AST OK: $path"
+          }
+      - name: go test (Windows)
+        env:
+          CGO_ENABLED: "0"
+        run: go test -count=1 ./pkg/... ./client/... ./server/... ./vpn/...
 
   cross-build:
     name: cross build (${{ matrix.goos }}/${{ matrix.goarch }})

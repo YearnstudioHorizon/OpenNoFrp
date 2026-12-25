@@ -11,7 +11,7 @@ import (
 
 // Local-only recovery for an unavailable provider or incorrect credentials.
 func runResetCaptcha() {
-	path := defaultConfigPath
+	path := config.DefaultConfigPath()
 	for i := 2; i < len(os.Args); i++ {
 		if os.Args[i] != "-c" || i+1 >= len(os.Args) {
 			fmt.Fprintln(os.Stderr, "用法: opennofrp-server reset-captcha [-c server.toml]")

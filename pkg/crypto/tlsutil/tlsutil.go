@@ -19,6 +19,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"opennofrp/pkg/winsec"
 )
 
 // CertFingerprint 计算 X.509 证书的 SHA-256 指纹，格式为大写冒号分隔：
@@ -121,12 +123,16 @@ func LoadOrCreateCert(certPath, keyPath string, hosts []string) (tls.Certificate
 	_, keyErr := os.Stat(keyPath)
 
 	if os.IsNotExist(certErr) || os.IsNotExist(keyErr) {
-		// 创建父目录
-		if err := os.MkdirAll(filepath.Dir(certPath), 0o700); err != nil {
-			return tls.Certificate{}, "", fmt.Errorf("tlsutil: 创建证书目录失败: %w", err)
+		// 创建父目录：先对私钥目录调用 EnsurePrivateDir（仅新建目录时收敛 ACL，不破坏已有共享目录）
+		certDir := filepath.Dir(certPath)
+		keyDir := filepath.Dir(keyPath)
+		if err := winsec.EnsurePrivateDir(keyDir); err != nil {
+			return tls.Certificate{}, "", fmt.Errorf("tlsutil: 创建或收敛私钥目录失败: %w", err)
 		}
-		if err := os.MkdirAll(filepath.Dir(keyPath), 0o700); err != nil {
-			return tls.Certificate{}, "", fmt.Errorf("tlsutil: 创建私钥目录失败: %w", err)
+		if filepath.Clean(certDir) != filepath.Clean(keyDir) {
+			if err := os.MkdirAll(certDir, 0o700); err != nil {
+				return tls.Certificate{}, "", fmt.Errorf("tlsutil: 创建证书目录失败: %w", err)
+			}
 		}
 
 		certPEM, keyPEM, fp, err := GenerateSelfSignedCert(hosts)
@@ -139,6 +145,9 @@ func LoadOrCreateCert(certPath, keyPath string, hosts []string) (tls.Certificate
 		}
 		if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
 			return tls.Certificate{}, "", fmt.Errorf("tlsutil: 写入私钥文件失败: %w", err)
+		}
+		if err := winsec.RestrictFile(keyPath); err != nil {
+			return tls.Certificate{}, "", fmt.Errorf("tlsutil: 收敛私钥文件权限失败: %w", err)
 		}
 
 		tlsCert, err := tls.X509KeyPair(certPEM, keyPEM)

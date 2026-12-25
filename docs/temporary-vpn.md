@@ -109,7 +109,7 @@ TCP / UDP 会由目标 Client 建立到回环服务的新连接；目标服务�
 
 Wintun 来自官方 <https://www.wintun.net/> 的 `wintun-0.14.1.zip`，
 原始压缩包 SHA-256：`07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51`。
-随附许可见 `vpn/internal/network/assets/WINTUN-LICENSE.txt`，发布包同样包含许可。
+随附许可见 `pkg/wintunutil/assets/WINTUN-LICENSE.txt`，发布包同样包含许可。
 WireGuard Go / Wintun Go 绑定以及 gVisor 按各项目许可证使用（对应版本见 `go.mod`）。
 
 自动测试使用模拟 TUN 和独立 TCP/IP 栈验证 TCP 收发及取消清理；

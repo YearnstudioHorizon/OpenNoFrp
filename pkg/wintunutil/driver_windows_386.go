@@ -1,4 +1,4 @@
-package network
+package wintunutil
 
 import _ "embed"
 
