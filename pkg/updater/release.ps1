@@ -343,6 +343,26 @@ function Get-OpenNoFrpManifestAssetEntry {
     return $entry
 }
 
+function Get-OpenNoFrpFileSha256 {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$FilePath
+    )
+
+    $resolvedPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($FilePath)
+    $sha256 = $null
+    $stream = $null
+    try {
+        $sha256 = [System.Security.Cryptography.SHA256]::Create()
+        $stream = [System.IO.File]::OpenRead($resolvedPath)
+        $hashBytes = $sha256.ComputeHash($stream)
+        return ([System.BitConverter]::ToString($hashBytes)).Replace('-', '').ToLowerInvariant()
+    } finally {
+        if ($null -ne $stream) { $stream.Dispose() }
+        if ($null -ne $sha256) { $sha256.Dispose() }
+    }
+}
+
 function Assert-OpenNoFrpAssetIntegrity {
     param(
         [Parameter(Mandatory = $true)]
@@ -363,7 +383,7 @@ function Assert-OpenNoFrpAssetIntegrity {
         throw "Downloaded asset size mismatch (expected $ExpectedSize bytes, got $actualSize bytes); deleted unverified file."
     }
 
-    $actualHash = (Get-FileHash -LiteralPath $FilePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $actualHash = Get-OpenNoFrpFileSha256 -FilePath $FilePath
     if ($actualHash -cne $ExpectedSha256.ToLowerInvariant()) {
         Remove-Item -LiteralPath $FilePath -Force -ErrorAction SilentlyContinue
         throw "Downloaded asset SHA-256 mismatch (expected $($ExpectedSha256.ToLowerInvariant()), got $actualHash); deleted unverified file."

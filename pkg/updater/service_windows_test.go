@@ -524,14 +524,6 @@ Write-Output "AST_OK"
 	if err := os.WriteFile(goodFile, goodPayload, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	badSizeFile := filepath.Join(dir, "bad-size.exe")
-	if err := os.WriteFile(badSizeFile, []byte("short"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	badHashFile := filepath.Join(dir, "bad-hash.exe")
-	if err := os.WriteFile(badHashFile, bytes.Repeat([]byte("X"), len(goodPayload)), 0o600); err != nil {
-		t.Fatal(err)
-	}
 
 	contractScript := `
 param([string]$ReleaseScript, [string]$ManifestPath, [string]$GoodFile, [string]$BadSizeFile, [string]$BadHashFile)
@@ -553,9 +545,11 @@ try {
 }
 if (-not $httpRejected) { throw "HTTP URL was not rejected" }
 
-# Check manifest parsing
+# Check manifest parsing and pure-.NET SHA-256 helper
 $entry = Get-OpenNoFrpManifestAssetEntry -ManifestPath $ManifestPath -AssetName 'opennofrp-client-windows-amd64.exe'
 if ($entry.Size -ne (Get-Item -LiteralPath $GoodFile).Length) { throw "Unexpected manifest size" }
+$directHash = Get-OpenNoFrpFileSha256 -FilePath $GoodFile
+if ($directHash -cne $entry.Sha256) { throw "Unexpected SHA-256 from Get-OpenNoFrpFileSha256: $directHash" }
 
 # Valid asset passes integrity check
 $null = Assert-OpenNoFrpAssetIntegrity -FilePath $GoodFile -ExpectedSha256 $entry.Sha256 -ExpectedSize $entry.Size
@@ -586,16 +580,62 @@ Write-Output "CONTRACT_OK"
 	if err := os.WriteFile(contractPath, []byte(contractScript), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	out, err = exec.Command(
-		psExe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-		"-File", contractPath,
-		"-ReleaseScript", scriptPath,
-		"-ManifestPath", manifestPath,
-		"-GoodFile", goodFile,
-		"-BadSizeFile", badSizeFile,
-		"-BadHashFile", badHashFile,
-	).CombinedOutput()
-	if err != nil || !strings.Contains(string(out), "CONTRACT_OK") {
-		t.Fatalf("PowerShell contract test failed: err=%v output=%s", err, string(out))
+
+	nonPS51ModuleDir := filepath.Join(dir, "non-ps51-modules")
+	if err := os.MkdirAll(nonPS51ModuleDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	replaceEnv := func(base []string, key, value string) []string {
+		out := make([]string, 0, len(base)+1)
+		for _, kv := range base {
+			if k, _, ok := strings.Cut(kv, "="); ok && strings.EqualFold(k, key) {
+				continue
+			}
+			out = append(out, kv)
+		}
+		return append(out, key+"="+value)
+	}
+
+	envCases := []struct {
+		name         string
+		overridePath *string
+	}{
+		{name: "inherited_PSModulePath"},
+		{name: "empty_PSModulePath", overridePath: new(string)},
+		{name: "non_ps51_PSModulePath", overridePath: func() *string {
+			v := nonPS51ModuleDir + `;C:\Program Files\PowerShell\7\Modules`
+			return &v
+		}()},
+	}
+
+	for _, tc := range envCases {
+		t.Run(tc.name, func(t *testing.T) {
+			caseBadSize := filepath.Join(dir, tc.name+"-bad-size.exe")
+			if err := os.WriteFile(caseBadSize, []byte("short"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			caseBadHash := filepath.Join(dir, tc.name+"-bad-hash.exe")
+			if err := os.WriteFile(caseBadHash, bytes.Repeat([]byte("X"), len(goodPayload)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			cmd := exec.Command(
+				psExe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+				"-File", contractPath,
+				"-ReleaseScript", scriptPath,
+				"-ManifestPath", manifestPath,
+				"-GoodFile", goodFile,
+				"-BadSizeFile", caseBadSize,
+				"-BadHashFile", caseBadHash,
+			)
+			if tc.overridePath != nil {
+				cmd.Env = replaceEnv(os.Environ(), "PSModulePath", *tc.overridePath)
+			}
+			out, err := cmd.CombinedOutput()
+			if err != nil || !strings.Contains(string(out), "CONTRACT_OK") {
+				t.Fatalf("PowerShell contract test (%s) failed: err=%v output=%s", tc.name, err, string(out))
+			}
+		})
 	}
 }
